@@ -6,7 +6,7 @@ This node only bridges raw motion-capture rigid body measurements:
 - Applies optional right-handed world_axis_map so nokov_world is Z-up.
 - Estimates body-frame linear and angular velocities from consecutive valid frames.
 - Leaves rigid-body-to-base_link extrinsics (T_SB), world alignment (T_AW),
-  and flight gating exclusively to state_adapter and flight_supervisor.
+  and flight gating exclusively to uav_system odom_bridge.
 """
 
 import math
@@ -197,6 +197,9 @@ class NokovOdometryNode(Node):
         self.max_mean_error = float(self.declare_parameter("max_mean_error", 0.0).value)
         self.expected_rate = float(self.declare_parameter("expected_rate", 100.0).value)
         self.stale_timeout = float(self.declare_parameter("stale_timeout", 0.5).value)
+        self.reject_zero_pose = bool(self.declare_parameter("reject_zero_pose", True).value)
+        self.max_frozen_frames = int(self.declare_parameter("max_frozen_frames", 15).value)
+        self.connect_retry_seconds = float(self.declare_parameter("connect_retry_seconds", 2.0).value)
 
         pos_std = float(self.declare_parameter("position_stddev", 0.005).value)
         ori_std = float(self.declare_parameter("orientation_stddev", 0.02).value)
@@ -226,17 +229,16 @@ class NokovOdometryNode(Node):
         self.last_rx_monotonic = None
         self.rate_window_start = time.monotonic()
         self.rate_window_count = 0
+        self._last_raw_sample = None
+        self._frozen_count = 0
+        self._frozen_warned = False
 
         self.client = nokovsdk.PySDKClient()
         version = self.client.PyNokovVersion()
         self.get_logger().info(
             f"NOKOV SDK {version[0]}.{version[1]}.{version[2]}.{version[3]}; connecting to {self.server_ip}"
         )
-        result = self.client.Initialize(self.server_ip.encode("utf-8"))
-        if result != 0:
-            raise RuntimeError(f"Failed to connect to NOKOV server {self.server_ip} (rc={result})")
-
-        resolved_name = self._resolve_rigid_body()
+        resolved_name = self._connect_with_retry()
         self.data_callback = self._on_mocap_frame
         cb_rc = self.client.PySetDataCallback(self.data_callback, None)
         if cb_rc != 0:
@@ -248,6 +250,22 @@ class NokovOdometryNode(Node):
             f"topic={self.output_topic}, frames={self.frame_id}->{self.child_frame_id}"
         )
         self.status_timer = self.create_timer(1.0, self._status_callback)
+
+    def _connect_with_retry(self):
+        retry = max(0.2, self.connect_retry_seconds)
+        while rclpy.ok():
+            result = self.client.Initialize(self.server_ip.encode("utf-8"))
+            if result == 0:
+                try:
+                    return self._resolve_rigid_body()
+                except RuntimeError as exc:
+                    self.get_logger().warn(f"NOKOV rigid body lookup pending ({exc}); retrying in {retry:.1f}s")
+            else:
+                self.get_logger().warn(
+                    f"NOKOV server {self.server_ip} connect failed (rc={result}); retrying in {retry:.1f}s"
+                )
+            time.sleep(retry)
+        raise RuntimeError("Interrupted while connecting to NOKOV server")
 
     def _read_descriptions(self):
         pointer = nokovsdk.POINTER(nokovsdk.DataDescriptions)()
@@ -306,10 +324,32 @@ class NokovOdometryNode(Node):
         if self.max_mean_error > 0.0 and float(body.MeanError) > self.max_mean_error:
             return
 
+        raw_sample = (
+            float(body.x), float(body.y), float(body.z),
+            float(body.qx), float(body.qy), float(body.qz), float(body.qw),
+        )
+        if self.reject_zero_pose and (abs(raw_sample[0]) + abs(raw_sample[1]) + abs(raw_sample[2])) < 1.0e-9:
+            return
+        if self.max_frozen_frames > 0:
+            with self.lock:
+                if raw_sample == self._last_raw_sample:
+                    self._frozen_count += 1
+                    if self._frozen_count >= self.max_frozen_frames:
+                        if not self._frozen_warned:
+                            self._frozen_warned = True
+                            self.get_logger().warn(
+                                f"NOKOV rigid body frozen for {self._frozen_count} frames (occluded?); suppressing output"
+                            )
+                        return
+                else:
+                    self._last_raw_sample = raw_sample
+                    self._frozen_count = 0
+                    self._frozen_warned = False
+
         transformed = transform_pose(
             self.world_matrix,
-            (float(body.x), float(body.y), float(body.z)),
-            (float(body.qx), float(body.qy), float(body.qz), float(body.qw)),
+            raw_sample[:3],
+            raw_sample[3:],
         )
         if transformed is None:
             return

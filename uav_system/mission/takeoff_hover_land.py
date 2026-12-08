@@ -1,4 +1,5 @@
 """Relative takeoff to target height, hover, then request AUTO.LAND."""
+import math
 
 
 class TakeoffHoverLand:
@@ -12,6 +13,9 @@ class TakeoffHoverLand:
         self.height_tol = float(config["height_tolerance"])
         self.hover_seconds = float(config["hover_seconds"])
         self.flight_timeout = float(config["flight_timeout"])
+        self.max_xy_deviation = float(config.get("max_xy_deviation", 1.5))
+        if self.max_xy_deviation <= 0.0:
+            raise ValueError("max_xy_deviation must be positive")
         self.origin = None
         self.since = 0.0
         self.phase = "TAKEOFF"
@@ -24,6 +28,10 @@ class TakeoffHoverLand:
 
     def step(self, now, local):
         x, y, z0, yaw = self.origin
+        xy_err = math.hypot(local[0] - x, local[1] - y)
+        if xy_err > self.max_xy_deviation:
+            raise ValueError(f"horizontal deviation {xy_err:.2f}m exceeded {self.max_xy_deviation:.2f}m")
+
         target_height = z0 + self.height
         if self.phase == "TAKEOFF":
             target_z = min(target_height, z0 + self.climb_rate * max(0.0, now - self.since))

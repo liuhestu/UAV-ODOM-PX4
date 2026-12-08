@@ -1,4 +1,4 @@
-"""Terminal 1: base data chain (config-driven perception source + MAVROS2 + odom_bridge)."""
+"""Terminal 1: base data chain (config-driven perception source + lean MAVROS2 + odom_bridge)."""
 import glob
 import os
 import yaml
@@ -10,6 +10,18 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_xml.launch_description_sources import XMLLaunchDescriptionSource
 
+# Only load the core MAVROS2 plugins required for PX4 EV fusion, Offboard position loop, and recording.
+MAVROS_PLUGIN_ALLOWLIST = [
+    "sys_status",
+    "sys_time",
+    "command",
+    "local_position",
+    "imu",
+    "odometry",
+    "setpoint_position",
+    "rc_io",
+]
+
 
 def _is_true(value):
     return str(value).strip().lower() in ("true", "1", "yes", "on")
@@ -19,7 +31,6 @@ def _detect_fcu_url(requested):
     req = str(requested).strip()
     if req and req.lower() != "auto":
         return req
-    # 1. Prefer Pixhawk direct USB (ACM)
     px4_by_id = sorted(
         glob.glob("/dev/serial/by-id/*PX4*")
         + glob.glob("/dev/serial/by-id/*3D_Robotics*")
@@ -30,7 +41,6 @@ def _detect_fcu_url(requested):
     acms = sorted(glob.glob("/dev/ttyACM*"))
     if acms:
         return f"{acms[0]}:57600"
-    # 2. Fallback to USB-TTL adapter (TELEM2 @ 921600)
     usbs = sorted(glob.glob("/dev/ttyUSB*"))
     if usbs:
         return f"{usbs[0]}:921600"
@@ -92,15 +102,25 @@ def _launch_setup(context):
     if start_mavros and not simulated:
         fcu_url = _detect_fcu_url(fcu_url_arg)
         mavros_share = get_package_share_directory("mavros")
-        actions.append(LogInfo(msg=f"[uav_system] Using FCU URL: {fcu_url}"))
+        px4_config_yaml = os.path.join(mavros_share, "launch", "px4_config.yaml")
+        actions.append(LogInfo(msg=f"[uav_system] Using FCU URL: {fcu_url} (lean MAVROS2 plugins: {len(MAVROS_PLUGIN_ALLOWLIST)})"))
         actions.append(
-            GroupAction(
-                scoped=True,
-                actions=[
-                    IncludeLaunchDescription(
-                        XMLLaunchDescriptionSource(os.path.join(mavros_share, "launch", "px4.launch")),
-                        launch_arguments={"namespace": "mavros", "fcu_url": fcu_url}.items(),
-                    )
+            Node(
+                package="mavros",
+                executable="mavros_node",
+                namespace="mavros",
+                output="screen",
+                parameters=[
+                    px4_config_yaml,
+                    {
+                        "fcu_url": fcu_url,
+                        "gcs_url": "",
+                        "tgt_system": 1,
+                        "tgt_component": 1,
+                        "fcu_protocol": "v2.0",
+                        "plugin_denylist": ["*"],
+                        "plugin_allowlist": MAVROS_PLUGIN_ALLOWLIST,
+                    },
                 ],
             )
         )

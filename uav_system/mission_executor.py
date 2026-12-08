@@ -54,6 +54,7 @@ class MissionRunner:
         transition_timeout=8.0,
         landing_timeout=60.0,
         disarm_delay_seconds=1.5,
+        retry_period=1.0,
     ):
         self.task = task
         self.auto_arm = bool(auto_arm)
@@ -62,6 +63,7 @@ class MissionRunner:
         self.transition_timeout = float(transition_timeout)
         self.landing_timeout = float(landing_timeout)
         self.disarm_delay_seconds = float(disarm_delay_seconds)
+        self.retry_period = float(retry_period)
 
         self.state = "WAIT_FCU"
         self.detail = ""
@@ -70,10 +72,9 @@ class MissionRunner:
         self._ready_since = None
         self._ground_since = None
         self._hold_pose = None
-        self._sent_offboard = False
-        self._sent_arm = False
-        self._sent_land = False
-        self._sent_disarm = False
+        self._last_target = None
+        self._last_req_at = -1e9
+        self._land_confirmed = False
 
     def _abort(self, reason):
         self.state = "ABORTED"
@@ -81,17 +82,28 @@ class MissionRunner:
         self.detail = reason
         return StepAction(state=self.state, detail=reason)
 
-    def _enter_land(self, now, reason=""):
+    def _due_retry(self, now):
+        if (now - self._last_req_at) >= self.retry_period:
+            self._last_req_at = now
+            return True
+        return False
+
+    def _enter_land(self, now, reason="", hold_target=None):
         self.state = "WAIT_LAND"
         self.phase = "WAIT_LAND"
         self.detail = reason
         self._since = now
         self._ground_since = None
-        req_mode = None
-        if not self._sent_land:
-            self._sent_land = True
-            req_mode = "AUTO.LAND"
-        return StepAction(state=self.state, request_mode=req_mode, detail=reason)
+        self._land_confirmed = False
+        self._last_req_at = now
+        if hold_target is not None:
+            self._last_target = tuple(hold_target)
+        return StepAction(
+            state=self.state,
+            target=self._last_target,
+            request_mode="AUTO.LAND",
+            detail=reason,
+        )
 
     def tick(self, now, connected, armed, mode, landed_state, local_pose, estimator_valid=True, system_status=3):
         if self.state in ("DONE", "ABORTED"):
@@ -118,6 +130,7 @@ class MissionRunner:
             if (now - self._ready_since) < self.ready_stable_seconds:
                 return StepAction(state=self.state, detail="confirming stable ground state")
             self._hold_pose = tuple(local_pose)
+            self._last_target = self._hold_pose
             self._since = now
             self.state = "PRESTREAM"
             self.phase = "PRESTREAM"
@@ -135,7 +148,7 @@ class MissionRunner:
                 self.state = "WAIT_OFFBOARD"
                 self.phase = "WAIT_OFFBOARD"
                 self._since = now
-                self._sent_offboard = True
+                self._last_req_at = now
                 return StepAction(state=self.state, target=self._hold_pose, request_mode="OFFBOARD")
             return StepAction(state=self.state, target=self._hold_pose)
 
@@ -146,24 +159,26 @@ class MissionRunner:
                 self.state = "WAIT_ARM"
                 self.phase = "WAIT_ARM"
                 self._since = now
+                self._last_req_at = -1e9
                 return StepAction(state=self.state, target=self._hold_pose)
             if (now - self._since) > self.transition_timeout:
                 return self._abort("OFFBOARD mode confirmation timeout (check PX4 preflight / EV fusion)")
-            return StepAction(state=self.state, target=self._hold_pose)
+            req_mode = "OFFBOARD" if self._due_retry(now) else None
+            return StepAction(state=self.state, target=self._hold_pose, request_mode=req_mode)
 
         if self.state == "WAIT_ARM":
             if mode != "OFFBOARD":
                 return self._abort(f"mode left OFFBOARD ({mode}) while waiting for ARM")
             if armed:
                 if local_pose is None:
-                    return self._enter_land(now, "local pose unavailable at mission start")
+                    return self._enter_land(now, "local pose unavailable at mission start", self._hold_pose)
                 target, self.phase, done = self.task.start(now, local_pose)
+                self._last_target = tuple(target)
                 self.state = "ACTIVE"
                 if done:
-                    return self._enter_land(now)
+                    return self._enter_land(now, hold_target=self._last_target)
                 return StepAction(state=self.phase, target=target)
-            if self.auto_arm and not self._sent_arm and system_status == 3:
-                self._sent_arm = True
+            if self.auto_arm and system_status == 3 and self._due_retry(now):
                 return StepAction(state=self.state, target=self._hold_pose, request_arm=True)
             if self.auto_arm and (now - self._since) > self.transition_timeout:
                 return self._abort("ARM confirmation timeout (check PX4 preflight checks)")
@@ -175,13 +190,14 @@ class MissionRunner:
             if not armed:
                 return self._abort("FCU disarmed during mission")
             if local_pose is None:
-                return self._enter_land(now, "local_position/odom stale during mission")
+                return self._enter_land(now, "local_position/odom stale during mission", self._last_target)
             try:
                 target, self.phase, done = self.task.step(now, local_pose)
             except ValueError as exc:
-                return self._enter_land(now, str(exc))
+                return self._enter_land(now, str(exc), local_pose)
+            self._last_target = tuple(target)
             if done:
-                return self._enter_land(now)
+                return self._enter_land(now, hold_target=self._last_target)
             return StepAction(state=self.phase, target=target)
 
         if self.state == "WAIT_LAND":
@@ -191,18 +207,29 @@ class MissionRunner:
                 return StepAction(state="DONE", detail=self.detail)
             if (now - self._since) > self.landing_timeout:
                 return self._abort("landing/disarm timeout")
-            if mode == "AUTO.LAND" and landed_state == ON_GROUND:
-                if self._ground_since is None:
-                    self._ground_since = now
-                elif (now - self._ground_since) >= self.disarm_delay_seconds and not self._sent_disarm:
-                    self._sent_disarm = True
-                    return StepAction(state=self.state, request_arm=False, detail=self.detail)
-            else:
-                self._ground_since = None
-            return StepAction(state=self.state, detail=self.detail)
+            if mode == "AUTO.LAND":
+                if not self._land_confirmed:
+                    self._land_confirmed = True
+                    self._last_req_at = -1e9
+                if landed_state == ON_GROUND:
+                    if self._ground_since is None:
+                        self._ground_since = now
+                    elif (now - self._ground_since) >= self.disarm_delay_seconds and self._due_retry(now):
+                        return StepAction(state=self.state, request_arm=False, detail=self.detail)
+                else:
+                    self._ground_since = None
+                return StepAction(state=self.state, detail=self.detail)
+
+            # Pilot switched out of AUTO.LAND (or left OFFBOARD before AUTO.LAND engaged).
+            if self._land_confirmed or mode != "OFFBOARD":
+                return self._abort(f"manual takeover during landing: mode={mode}")
+
+            # Still in OFFBOARD waiting for AUTO.LAND acknowledgement: keep setpoint alive and retry.
+            hold = tuple(local_pose) if local_pose is not None else self._last_target
+            req_mode = "AUTO.LAND" if self._due_retry(now) else None
+            return StepAction(state=self.state, target=hold, request_mode=req_mode, detail=self.detail)
 
         return self._abort(f"unknown state: {self.state}")
-
 
 
 def load_mission_from_yaml(yaml_path, base_dir=None):
@@ -218,7 +245,6 @@ def load_mission_from_yaml(yaml_path, base_dir=None):
     if not os.path.isabs(rel):
         if base_dir:
             candidates.append(os.path.join(str(base_dir), rel))
-        # Relative to package root when yaml is in <pkg>/config/mission/<name>.yaml
         pkg_root = os.path.dirname(os.path.dirname(os.path.dirname(yaml_path)))
         candidates.append(os.path.join(pkg_root, rel))
         candidates.append(os.path.join(os.path.dirname(yaml_path), rel))
@@ -373,7 +399,7 @@ class MissionExecutorNode(Node):
             x, y, z, yaw = action.target
             sp = PoseStamped()
             sp.header.stamp = self.get_clock().now().to_msg()
-            sp.header.frame_id = "map"
+            sp.header.frame_id = "odom"
             sp.pose.position.x = float(x)
             sp.pose.position.y = float(y)
             sp.pose.position.z = float(z)
@@ -416,31 +442,24 @@ def main(args=None):
             rclpy.shutdown()
 
     signal.signal(signal.SIGTERM, _on_sigterm)
-
-    def _loop():
-        period = 1.0 / 30.0
-        while rclpy.ok() and not stop.is_set():
-            t0 = time.monotonic()
-            node.tick()
-            stop.wait(max(0.001, period - (time.monotonic() - t0)))
-
-    worker = threading.Thread(target=_loop, daemon=True)
-    worker.start()
-    executor = MultiThreadedExecutor(num_threads=4)
+    executor = MultiThreadedExecutor(num_threads=2)
     executor.add_node(node)
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
     try:
-        executor.spin()
+        while rclpy.ok() and not stop.is_set():
+            node.tick()
+            time.sleep(0.05)  # 20 Hz setpoint & state-machine loop
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
         stop.set()
         try:
-            worker.join(timeout=1.0)
-        except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+            executor.remove_node(node)
+            executor.shutdown()
+            node.destroy_node()
+        except Exception:
             pass
-        executor.remove_node(node)
-        executor.shutdown()
-        node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
 

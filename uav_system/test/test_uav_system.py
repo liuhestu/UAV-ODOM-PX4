@@ -8,6 +8,7 @@ import yaml
 
 from uav_system.geometry import OdometryAdapter, covariance, quaternion, rotation, yaw_from_quaternion
 from uav_system.mission_executor import MissionRunner, ON_GROUND, load_mission_from_yaml
+from uav_system.odom_bridge import OdomGate
 
 PKG = Path(__file__).resolve().parents[1]
 WORKSPACE = PKG.parent
@@ -131,12 +132,71 @@ class MissionExecutorTests(unittest.TestCase):
             self.assertIsNone(act2.request_mode)
 
 
+    def test_retries_mode_requests_and_aborts_on_landing_takeover(self):
+        task, _, _ = load_mission_from_yaml(PKG / "config/mission/propellerless_motor_check.yaml")
+        runner = MissionRunner(task, auto_arm=True, retry_period=1.0)
+        origin = (0.0, 0.0, 0.0, 0.0)
+        runner.tick(0.0, True, False, "AUTO.LOITER", ON_GROUND, origin)
+        runner.tick(1.6, True, False, "AUTO.LOITER", ON_GROUND, origin)
+        act1 = runner.tick(3.7, True, False, "AUTO.LOITER", ON_GROUND, origin)
+        self.assertEqual(act1.request_mode, "OFFBOARD")
+        # Not due yet at +0.4s, retried at +1.1s
+        self.assertIsNone(runner.tick(4.1, True, False, "AUTO.LOITER", ON_GROUND, origin).request_mode)
+        self.assertEqual(runner.tick(4.8, True, False, "AUTO.LOITER", ON_GROUND, origin).request_mode, "OFFBOARD")
+        # Confirm OFFBOARD & ARM -> ACTIVE -> WAIT_LAND
+        runner.tick(5.0, True, False, "OFFBOARD", ON_GROUND, origin)
+        runner.tick(5.1, True, True, "OFFBOARD", ON_GROUND, origin)
+        act_land = runner.tick(16.0, True, True, "OFFBOARD", ON_GROUND, origin)
+        self.assertEqual(act_land.state, "WAIT_LAND")
+        self.assertEqual(act_land.request_mode, "AUTO.LAND")
+        # While AUTO.LAND not yet acked, setpoint continues and AUTO.LAND retries
+        act_retry = runner.tick(17.1, True, True, "OFFBOARD", ON_GROUND, origin)
+        self.assertIsNotNone(act_retry.target)
+        self.assertEqual(act_retry.request_mode, "AUTO.LAND")
+        # Once AUTO.LAND confirmed, setpoint stops; pilot takeover aborts immediately
+        act_ack = runner.tick(17.5, True, True, "AUTO.LAND", 2, origin)
+        self.assertIsNone(act_ack.target)
+        act_takeover = runner.tick(18.0, True, True, "STABILIZED", 2, origin)
+        self.assertEqual(act_takeover.state, "ABORTED")
+
+    def test_takeoff_horizontal_deviation_triggers_land(self):
+        task, _, _ = load_mission_from_yaml(PKG / "config/mission/takeoff_hover_land.yaml")
+        runner = MissionRunner(task, auto_arm=True)
+        self._advance_to_active(runner, origin=(0.0, 0.0, 0.0, 0.0))
+        act = runner.tick(6.0, True, True, "OFFBOARD", 2, (2.5, 0.0, 0.3, 0.0))
+        self.assertEqual(act.state, "WAIT_LAND")
+        self.assertEqual(act.request_mode, "AUTO.LAND")
+        self.assertIn("horizontal deviation", act.detail)
+
+
+class OdomGateTests(unittest.TestCase):
+    def test_rate_limit_jump_recovery_and_stamp_guard(self):
+        gate = OdomGate(ev_rate_hz=20.0, max_pos_step=0.5, max_speed=5.0, stale_reset_seconds=1.0)
+        eye = np.eye(3)
+        self.assertTrue(gate.should_process(1.00))
+        ok, _ = gate.accept_pose(np.array([0.0, 0.0, 0.0]), eye, 1_000_000_000, 1.00)
+        self.assertTrue(ok)
+        # Rate-limited before 50ms
+        self.assertFalse(gate.should_process(1.02))
+        self.assertTrue(gate.should_process(1.06))
+        # Backwards timestamp rejected
+        ok_s, _ = gate.check_stamp(900_000_000, 1.06)
+        self.assertFalse(ok_s)
+        # Sudden 2m glitch over 60ms rejected
+        ok_j, _ = gate.accept_pose(np.array([2.0, 0.0, 0.0]), eye, 1_060_000_000, 1.06)
+        self.assertFalse(ok_j)
+        # After >1.0s outage, bridge re-anchors instead of deadlocking forever
+        ok_r, note = gate.accept_pose(np.array([2.0, 0.0, 0.0]), eye, 2_500_000_000, 2.50)
+        self.assertTrue(ok_r)
+        self.assertIn("re-anchored", note)
+
+
 class StructureAndConfigTests(unittest.TestCase):
     def test_workspace_layout(self):
         for forbidden in (WORKSPACE / "src", PKG / "uav_system", PKG / "msg", PKG / "scripts",
                           PKG / "mock_odom_node.py", PKG / "config/state_sources/mock.yaml"):
             self.assertFalse(forbidden.exists(), f"Unexpected path exists: {forbidden}")
-        for required in (PKG / "launch/uav_system.launch.py", PKG / "launch/mission_executor.launch.py",
+        for required in (PKG / "launch/uav_system.launch.py", PKG / "launch/mission_executor.launch.py", PKG / "launch/record_flight.launch.py",
                          PKG / "mission/takeoff_hover_land.py", WORKSPACE / "perception/nokov/package.xml"):
             self.assertTrue(required.is_file(), f"Missing required path: {required}")
 

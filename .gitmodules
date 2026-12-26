@@ -1,0 +1,4 @@
+[submodule "perception/open_vins"]
+	path = perception/open_vins
+	url = https://github.com/liuhestu/openvins_uav.git
+	branch = main

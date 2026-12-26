@@ -1,16 +1,26 @@
 # Local editor and Python environments
 .vscode/
 .venv*/
-__pycache__/
+**/__pycache__/
 *.py[cod]
+.pytest_cache/
 
 # Machine-local GeographicLib data
 .geographiclib/
+
+# Third-party sources and vendor SDKs (excluded from Git)
+third_party/
 
 # ROS 2 / colcon generated output
 build/
 install/
 log/
+
+# Legacy ROS 1 / catkin generated output
+devel/
+.catkin_tools/
+logs/
+.legacy_catkin/
 
 # Runtime captures and large generated artifacts
 *.bag
@@ -18,19 +28,12 @@ log/
 *.db3
 *.mcap
 *.ulg
+*.partial
 *.pcap
 *.log
-flight_logs
+flight_logs/
 
 # Common local files
 .DS_Store
 *~
 *.swp
-
-# ROS1 catkin generated output
-devel/
-.catkin_tools/
-logs/
-
-# Previous workspace build products retained during layout migration
-.legacy_catkin/

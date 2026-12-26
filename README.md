@@ -1,40 +1,54 @@
-# UAV-ODOM-PX4 catkin 工作区
+# UAV-ODOM-PX4 (ROS 2 Humble)
 
-本仓库是完整的 ROS1 Noetic 工作区。源码保存为真实目录，不使用仓库内发现链接。
+本仓库是面向 Jetson / Ubuntu 22.04 的 ROS 2 Humble `colcon` 工作区，采用 PX4 EKF2 与 PX4 原生位置/姿态控制器，通过 MAVROS2 接入外部里程计（OpenVINS / NOKOV 动捕）。
+
+已验证的 ROS 1 Noetic 基线归档于 Git Tag `ros1-noetic-verified`。
 
 ```text
 uav_odom_px4/
-├── scripts/build.sh
-├── src/
-│   ├── uav_system/        # 自有 ROS 包：构建清单、业务代码、配置、launch、测试与文档
-│   │   └── third_party/px4_autopilot/  # 固件源码，不参与 catkin 构建
-│   └── open_vins/         # OpenVINS 独立 ROS 包及配置
-├── build/                # 本地产物，不上传
-└── devel/                # 本地产物，不上传
+├── scripts/build.sh              # ROS 2 Humble colcon 构建脚本（-j2, --parallel-workers 1）
+├── uav_system/                   # 自有核心 ROS 2 包（消息、适配、监督、PX4 后端、任务执行、配置、launch、测试与文档）
+├── perception/
+│   ├── open_vins/                # Git submodule -> https://github.com/liuhestu/openvins_uav
+│   └── nokov/                    # 独立 ROS 2 ament_python 包（nokov_odometry）
+├── third_party/                  # 第三方 SDK / 固件源码（已通过 .gitignore 全部排除，不上传）
+├── build/                        # 本地产物，不上传
+├── install/                      # 本地产物，不上传
+└── log/                          # 本地产物，不上传
 ```
 
-## 构建与检查
-
-使用已有 Noetic、catkin_tools 和依赖环境：
+## 克隆与构建
 
 ```bash
+git clone --recurse-submodules https://github.com/liuhestu/UAV-ODOM-PX4.git uav_odom_px4
 cd uav_odom_px4
+source /opt/ros/humble/setup.bash
 ./scripts/build.sh
-source devel/setup.bash
-python3 -m pip install -r src/uav_system/requirements.txt
-bash src/uav_system/scripts/run_checks.sh
+source install/setup.bash
+python3 -m pip install -r uav_system/requirements.txt
+bash uav_system/scripts/run_checks.sh
 ```
 
-脚本默认限制为 2 个编译任务、1 个并行包，额外参数转交 `catkin build`，例如 `./scripts/build.sh --no-status`。已加载正确 Noetic 环境时也可以在工作区根目录直接执行 `catkin build`。不要混用 Humble 环境。
+脚本默认设置 `MAKEFLAGS=-j2` 与 `--parallel-workers 1`，仅扫描 `uav_system` 与 `perception`（`third_party/` 含 `COLCON_IGNORE` 不参与构建）。额外参数透传给 `colcon build`，例如 `./scripts/build.sh --packages-select uav_system`。
 
-依赖检查使用 `rosdep check --from-paths src --ignore-src`。Jetson/Jammy 的 Noetic、RealSense 和 OpenCV 需沿用本机环境，具体记录见 [本地验证](src/uav_system/docs/LOCAL_VALIDATION.md)。
+## 快速启动
 
-旧布局的构建产物已备份在本机 `.legacy_catkin/`，不上传、不作为新版构建结果使用。
+```bash
+# 纯软件 mock 链路验证（强制禁用 FCU 输出与自动解锁）
+ros2 launch uav_system uav_system.launch.py state_source:=mock start_mission_executor:=true
+
+# 实机基础链（D435i + OpenVINS + MAVROS2，不启动 Mission Executor）
+# Jetson JetPack 6 若使用 RSUSB 启用 D435i IMU，先导出对应 LD_LIBRARY_PATH（见 LOCAL_VALIDATION.md）
+ros2 launch uav_system uav_system.launch.py state_source:=openvins fcu_url:=/dev/ttyACM0:57600
+
+# 仅在明确授权且卸桨/满足安全门控后单独启动 Mission Executor
+ros2 launch uav_system mission_executor.launch.py
+```
 
 ## 项目文档
 
-- [业务包说明与启动入口](src/uav_system/README.md)
-- [架构与接口](src/uav_system/docs/ARCHITECTURE.md)
-- [验证记录](src/uav_system/docs/LOCAL_VALIDATION.md)
+- [业务包说明](uav_system/README.md)
+- [架构与接口](uav_system/docs/ARCHITECTURE.md)
+- [本地环境与验证记录](uav_system/docs/LOCAL_VALIDATION.md)
 
-先完成验证再执行任务。启动 Mission Executor 后，就绪时会自动请求模式与解锁；当前实机 VIO 和融合检查仍有未解决阻塞。
+先完成验证再执行飞行任务。启动 Mission Executor 且全部健康门控就绪后会自动请求 OFFBOARD 与 ARM；硬件测试、PX4 参数写入和固件刷写均需明确授权。

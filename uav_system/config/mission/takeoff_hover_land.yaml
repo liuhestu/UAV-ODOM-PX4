@@ -1,6 +1,6 @@
 # Relative takeoff, hover, and AUTO.LAND mission parameters.
 mission: mission/takeoff_hover_land.py
-auto_arm: true
+auto_arm: false
 height: 0.6               # Relative climb height (m)
 climb_rate: 0.2           # Climb speed (m/s)
 height_tolerance: 0.08    # Hover entry height tolerance (m)

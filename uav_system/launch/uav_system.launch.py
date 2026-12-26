@@ -1,9 +1,10 @@
 """Terminal 1: base data chain (config-driven perception source + MAVROS2 + odom_bridge)."""
+import glob
 import os
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, LogInfo, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -12,6 +13,31 @@ from launch_xml.launch_description_sources import XMLLaunchDescriptionSource
 
 def _is_true(value):
     return str(value).strip().lower() in ("true", "1", "yes", "on")
+
+
+def _detect_fcu_url(requested):
+    req = str(requested).strip()
+    if req and req.lower() != "auto":
+        return req
+    # 1. Prefer Pixhawk direct USB (ACM)
+    px4_by_id = sorted(
+        glob.glob("/dev/serial/by-id/*PX4*")
+        + glob.glob("/dev/serial/by-id/*3D_Robotics*")
+        + glob.glob("/dev/serial/by-id/*Pixhawk*")
+    )
+    if px4_by_id:
+        return f"{os.path.realpath(px4_by_id[0])}:57600"
+    acms = sorted(glob.glob("/dev/ttyACM*"))
+    if acms:
+        return f"{acms[0]}:57600"
+    # 2. Fallback to USB-TTL adapter (TELEM2 @ 921600)
+    usbs = sorted(glob.glob("/dev/ttyUSB*"))
+    if usbs:
+        return f"{usbs[0]}:921600"
+    raise RuntimeError(
+        "No FCU serial device found (/dev/ttyACM* or /dev/ttyUSB*). "
+        "Connect Pixhawk via USB or TELEM2 USB-TTL, or pass fcu_url:=<url> explicitly."
+    )
 
 
 def _launch_source_action(spec):
@@ -48,7 +74,7 @@ def _launch_setup(context):
     val = lambda key: LaunchConfiguration(key).perform(context)
     state_source = val("state_source")
     source_config = val("source_config")
-    fcu_url = val("fcu_url")
+    fcu_url_arg = val("fcu_url")
     start_source = _is_true(val("start_source"))
     start_mavros = _is_true(val("start_mavros"))
 
@@ -64,7 +90,9 @@ def _launch_setup(context):
     actions = []
 
     if start_mavros and not simulated:
+        fcu_url = _detect_fcu_url(fcu_url_arg)
         mavros_share = get_package_share_directory("mavros")
+        actions.append(LogInfo(msg=f"[uav_system] Using FCU URL: {fcu_url}"))
         actions.append(
             GroupAction(
                 scoped=True,
@@ -104,7 +132,11 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("state_source", default_value="openvins", description="Config name in config/state_sources/"),
         DeclareLaunchArgument("source_config", default_value="", description="Optional override YAML path"),
-        DeclareLaunchArgument("fcu_url", default_value="/dev/ttyACM0:57600", description="MAVROS2 FCU URL"),
+        DeclareLaunchArgument(
+            "fcu_url",
+            default_value="auto",
+            description="auto (detect USB /dev/ttyACM* or TELEM2 /dev/ttyUSB*) or explicit MAVROS2 fcu_url",
+        ),
         DeclareLaunchArgument("start_source", default_value="true", description="Launch perception source"),
         DeclareLaunchArgument("start_mavros", default_value="true", description="Launch MAVROS2"),
         OpaqueFunction(function=_launch_setup),

@@ -1,2 +1,4 @@
-# Only run on hardware with propellers removed; no climb target.
+# Only run with propellers removed; holds current ground position then requests AUTO.LAND.
+mission: mission/propellerless_motor_check.py
+auto_arm: true
 duration_seconds: 10.0

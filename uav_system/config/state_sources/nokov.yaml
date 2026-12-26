@@ -1,20 +1,15 @@
-# T_SB: base_link origin/axes expressed in SOURCE body frame. Units m; Hamilton xyzw.
-# T_AW: source world -> canonical odom, both gravity-aligned Z-up.
-# Calibration/verification false blocks arming; do not mark true before physical verification.
-schema_version: 1
+# NOKOV motion-capture external odometry source configuration.
+# Keep calibrated/verified false until physically verified on the rig.
 source:
   simulated: false
-  launches: []
-  nodes:
-    - package: nokov_odometry
-      executable: nokov_odometry_node
-      name: nokov_odometry
-      params:
-        server_ip: "10.1.1.198"
-        rigid_body_name: "imu1"
-        world_axis_map: ["x", "y", "z"]
-  owned_nodes:
-    - /nokov_odometry
+  node:
+    package: nokov_odometry
+    executable: nokov_odometry_node
+    name: nokov_odometry
+    params:
+      server_ip: "10.1.1.198"
+      rigid_body_name: "imu1"
+      world_axis_map: ["x", "y", "z"]
 input:
   topic: /nokov/odom
   world_frame: nokov_world
@@ -30,8 +25,8 @@ world_alignment:
   verified: false
   translation_xyz: [0.0, 0.0, 0.0]
   rotation_xyzw: [0.0, 0.0, 0.0, 1.0]
-adapter:
-  stale_timeout: 0.3
+bridge:
+  ev_rate_hz: 30.0
   max_position_step: 0.5
   max_rotation_step_rad: 0.6
   pose_variance_floor: [0.0001, 0.0001, 0.0001, 0.0004, 0.0004, 0.0004]

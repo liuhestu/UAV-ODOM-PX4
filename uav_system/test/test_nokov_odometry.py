@@ -4,8 +4,10 @@ import math
 import types
 import unittest
 from unittest.mock import patch
-from support import ROOT, WORKSPACE
-from uav_core.source_config import load_source
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[1]
+WORKSPACE = ROOT.parent
+import yaml
 
 
 def _load_nokov_module():
@@ -21,7 +23,7 @@ def _load_nokov_module():
     nav_mod.Odometry = object
     spec = importlib.util.spec_from_file_location(
         "nokov_odometry_node_under_test",
-        WORKSPACE / "perception/nokov/nokov_odometry/nokov_odometry_node.py",
+        WORKSPACE / "perception/nokov/nokov_odometry_node.py",
     )
     mod = importlib.util.module_from_spec(spec)
     with patch.dict("sys.modules", {
@@ -67,8 +69,8 @@ class NokovOdometryTests(unittest.TestCase):
         self.assertAlmostEqual(omega[2], 0.5, places=5)
 
     def test_nokov_source_config_is_minimal_and_uncalibrated(self):
-        cfg = load_source(ROOT / "config/state_sources/nokov.yaml")
-        node = cfg["source"]["nodes"][0]
+        cfg = yaml.safe_load((ROOT / "config/state_sources/nokov.yaml").read_text(encoding="utf-8"))
+        node = cfg["source"]["node"]
         self.assertEqual(node["package"], "nokov_odometry")
         self.assertEqual(node["executable"], "nokov_odometry_node")
         self.assertEqual(set(node["params"]), {"server_ip", "rigid_body_name", "world_axis_map"})

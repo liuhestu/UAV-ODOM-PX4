@@ -1,134 +1,111 @@
-"""Launch the ROS 2 Humble UAV base system (source, adapter, supervisor, MAVROS2 backend)."""
-from pathlib import Path
+"""Terminal 1: base data chain (config-driven perception source + MAVROS2 + odom_bridge)."""
+import os
+import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch_xml.launch_description_sources import XMLLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_xml.launch_description_sources import XMLLaunchDescriptionSource
 
 
-def _as_bool(value):
-    return str(value).strip().lower() in ("1", "true", "yes", "on")
+def _is_true(value):
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
 
 
-def _build_actions(context):
-    share = Path(get_package_share_directory("uav_system"))
-    state_source = LaunchConfiguration("state_source").perform(context)
-    source_config = LaunchConfiguration("source_config").perform(context) or str(
-        share / "config/state_sources" / f"{state_source}.yaml"
+def _launch_source_action(spec):
+    pkg_share = get_package_share_directory(spec["package"])
+    launch_path = os.path.join(pkg_share, "launch", spec["file"])
+    if not os.path.isfile(launch_path):
+        raise RuntimeError(f"Source launch file not found: {launch_path}")
+    src = (
+        PythonLaunchDescriptionSource(launch_path)
+        if launch_path.endswith(".py")
+        else XMLLaunchDescriptionSource(launch_path)
     )
-    is_mock = state_source == "mock"
-    start_mavros = _as_bool(LaunchConfiguration("start_mavros").perform(context)) and not is_mock
-    start_source = _as_bool(LaunchConfiguration("start_source").perform(context))
-    start_ev_observer = _as_bool(LaunchConfiguration("start_ev_observer").perform(context)) and not is_mock
-    output_enabled = _as_bool(LaunchConfiguration("output_enabled").perform(context)) and not is_mock
-    simulation_transport = _as_bool(LaunchConfiguration("simulation_transport").perform(context))
-    start_mission_executor = _as_bool(LaunchConfiguration("start_mission_executor").perform(context))
+    args = {
+        str(k): (str(v).lower() if isinstance(v, bool) else str(v))
+        for k, v in (spec.get("args") or {}).items()
+    }
+    return GroupAction(
+        scoped=True,
+        actions=[IncludeLaunchDescription(src, launch_arguments=args.items())],
+    )
 
+
+def _node_source_action(spec):
+    return Node(
+        package=spec["package"],
+        executable=spec["executable"],
+        name=spec.get("name", spec["executable"]),
+        output="screen",
+        parameters=[spec.get("params") or {}],
+    )
+
+
+def _launch_setup(context):
+    val = lambda key: LaunchConfiguration(key).perform(context)
+    state_source = val("state_source")
+    source_config = val("source_config")
+    fcu_url = val("fcu_url")
+    start_source = _is_true(val("start_source"))
+    start_mavros = _is_true(val("start_mavros"))
+
+    uav_share = get_package_share_directory("uav_system")
+    cfg_path = source_config or os.path.join(uav_share, "config", "state_sources", f"{state_source}.yaml")
+    if not os.path.isfile(cfg_path):
+        raise RuntimeError(f"State source config not found: {cfg_path}")
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+
+    src_cfg = cfg["source"]
+    simulated = bool(src_cfg.get("simulated", False))
     actions = []
-    if start_mavros:
-        mavros_share = Path(get_package_share_directory("mavros"))
+
+    if start_mavros and not simulated:
+        mavros_share = get_package_share_directory("mavros")
         actions.append(
-            IncludeLaunchDescription(
-                XMLLaunchDescriptionSource(str(mavros_share / "launch/px4.launch")),
-                launch_arguments={
-                    "namespace": "mavros",
-                    "fcu_url": LaunchConfiguration("fcu_url").perform(context),
-                    "gcs_url": LaunchConfiguration("gcs_url").perform(context),
-                }.items(),
+            GroupAction(
+                scoped=True,
+                actions=[
+                    IncludeLaunchDescription(
+                        XMLLaunchDescriptionSource(os.path.join(mavros_share, "launch", "px4.launch")),
+                        launch_arguments={"namespace": "mavros", "fcu_url": fcu_url}.items(),
+                    )
+                ],
             )
         )
 
-    actions.extend([
-        Node(
-            package="uav_system",
-            executable="state_source_manager.py",
-            name="state_source_manager",
-            output="screen",
-            parameters=[{
-                "source_config": source_config,
-                "start_source": start_source,
-            }],
-        ),
-        Node(
-            package="uav_system",
-            executable="state_adapter.py",
-            name="state_adapter",
-            output="screen",
-            parameters=[{"source_config": source_config}],
-        ),
-        Node(
-            package="uav_system",
-            executable="px4_backend.py",
-            name="control_backend",
-            output="screen",
-            parameters=[{
-                "config_file": str(share / "config/system/px4.yaml"),
-                "output_enabled": output_enabled,
-                "simulation_transport": simulation_transport,
-            }],
-        ),
-    ])
-
-    if start_ev_observer:
-        actions.append(
-            Node(
-                package="uav_system",
-                executable="px4_ev_observer.py",
-                name="px4_ev_observer",
-                output="screen",
-                parameters=[{"config_file": str(share / "config/system/flight_supervisor.yaml")}],
-            )
-        )
+    if start_source:
+        if "launch" in src_cfg:
+            actions.append(_launch_source_action(src_cfg["launch"]))
+        elif "node" in src_cfg:
+            actions.append(_node_source_action(src_cfg["node"]))
+        else:
+            raise RuntimeError(f"State source config must define source.launch or source.node: {cfg_path}")
 
     actions.append(
         Node(
             package="uav_system",
-            executable="flight_supervisor_node.py",
-            name="flight_supervisor",
+            executable="odom_bridge",
+            name="odom_bridge",
             output="screen",
             parameters=[{
-                "config_file": str(share / "config/system/flight_supervisor.yaml"),
-                "backend_output_enabled": output_enabled,
-                "simulation_transport": simulation_transport,
+                "state_source": state_source,
+                "source_config": cfg_path,
             }],
         )
     )
-
-    if start_mission_executor:
-        actions.append(
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(str(share / "launch/mission_executor.launch.py")),
-                launch_arguments={
-                    "mission_source": LaunchConfiguration("mission_source").perform(context),
-                    "mission_config": LaunchConfiguration("mission_config").perform(context),
-                    "executor_config": LaunchConfiguration("executor_config").perform(context),
-                    "auto_arm": "false" if is_mock else LaunchConfiguration("auto_arm").perform(context),
-                    "arm_method": "" if is_mock else LaunchConfiguration("arm_method").perform(context),
-                }.items(),
-            )
-        )
     return actions
 
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument("state_source", default_value="openvins"),
-        DeclareLaunchArgument("source_config", default_value=""),
-        DeclareLaunchArgument("start_mavros", default_value="true"),
-        DeclareLaunchArgument("start_source", default_value="true"),
-        DeclareLaunchArgument("start_ev_observer", default_value="true"),
-        DeclareLaunchArgument("output_enabled", default_value="true"),
-        DeclareLaunchArgument("simulation_transport", default_value="false"),
-        DeclareLaunchArgument("fcu_url", default_value="/dev/ttyACM0:57600"),
-        DeclareLaunchArgument("gcs_url", default_value=""),
-        DeclareLaunchArgument("start_mission_executor", default_value="false"),
-        DeclareLaunchArgument("mission_source", default_value="propellerless_motor_check"),
-        DeclareLaunchArgument("mission_config", default_value=""),
-        DeclareLaunchArgument("executor_config", default_value=""),
-        DeclareLaunchArgument("auto_arm", default_value=""),
-        DeclareLaunchArgument("arm_method", default_value=""),
-        OpaqueFunction(function=_build_actions),
+        DeclareLaunchArgument("state_source", default_value="openvins", description="Config name in config/state_sources/"),
+        DeclareLaunchArgument("source_config", default_value="", description="Optional override YAML path"),
+        DeclareLaunchArgument("fcu_url", default_value="/dev/ttyACM0:57600", description="MAVROS2 FCU URL"),
+        DeclareLaunchArgument("start_source", default_value="true", description="Launch perception source"),
+        DeclareLaunchArgument("start_mavros", default_value="true", description="Launch MAVROS2"),
+        OpaqueFunction(function=_launch_setup),
     ])

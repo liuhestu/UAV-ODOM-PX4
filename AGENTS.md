@@ -2,36 +2,30 @@
 
 ## Project Structure & Module Organization
 
-This repository is a ROS 2 Humble `colcon` workspace with flattened top-level directories (no outer `src/` folder):
+This repository is a ROS 2 Humble `colcon` workspace:
+- `uav_system/`: pure-Python (`ament_python`) package with zero custom messages, containing `odom_bridge` (extrinsic/coordinate bridge to `/mavros/odometry/out`), `mission_executor` (lightweight PX4 Offboard position-loop runner directly using MAVROS2), `config/state_sources/`, `config/mission/`, `launch/`, `test/`, and `docs/`.
+- `perception/open_vins/`: Git submodule (`https://github.com/liuhestu/openvins_uav`).
+- `perception/nokov/`: standalone ROS 2 `ament_python` package (`nokov_odometry`).
+- `third_party/`: local vendor SDKs/firmware excluded from Git via `.gitignore` and from `colcon` via `COLCON_IGNORE`.
 
-- `uav_system/`: core ROS 2 `ament_cmake` + `ament_cmake_python` package containing custom messages (`msg/`), state source management, state adaptation, supervision, MAVROS2 PX4 backend, mission executor, shared `uav_core`, configs (`config/{state_sources,system,mission}`), Python launches (`launch/`), tests (`test/`), scripts (`scripts/`), and docs (`docs/`).
-- `perception/open_vins/`: Git submodule pointing to `https://github.com/liuhestu/openvins_uav` (includes verified UAV patches and RealSense D435i configs).
-- `perception/nokov/`: independent ROS 2 `ament_python` package (`nokov_odometry`, avoiding collision with vendor Python package `nokov`).
-- `third_party/`: machine-local third-party sources and vendor SDKs (`px4_autopilot/`, `XING_Python_SDK/`, etc.), excluded from Git via `.gitignore` and skipped by colcon via `COLCON_IGNORE`.
-
-Keep generated `build/`, `install/`, `log/`, and `flight_logs/` out of commits. The verified ROS 1 Noetic baseline is archived at tag `ros1-noetic-verified`.
+Archived baselines:
+- `ros1-noetic-verified` (ROS 1 Noetic)
+- `ros2-humble-full-verified` (pre-simplification ROS 2 full supervisor/backend stack)
 
 ## Build, Test, and Development Commands
 
-Run from `/home/jetson/uav_odom_px4` in a clean ROS 2 Humble environment (never mix ROS 1 Noetic into this workspace):
-
 ```bash
-./scripts/build.sh                                    # colcon build --base-paths uav_system perception
-source /opt/ros/humble/setup.bash
+./build.sh
 source install/setup.bash
-export LD_LIBRARY_PATH="/home/jetson/px4_openvins_exp/rsusb_install/lib:${LD_LIBRARY_PATH:-}"
-bash uav_system/scripts/run_checks.sh                 # Unit + structure + whitespace checks
-ros2 launch uav_system uav_system.launch.py state_source:=mock
+PYTHONPATH=.:perception/nokov python3 -m unittest discover -s uav_system/test -p 'test_*.py' -v
+
+# Terminal 1: base data chain
+ros2 launch uav_system uav_system.launch.py state_source:=openvins
+
+# Terminal 2: mission
+ros2 launch uav_system mission_executor.launch.py mission_source:=propellerless_motor_check
 ```
 
-## Coding Style & Naming Conventions
+## Coding Style & Hardware Boundaries
 
-Use four-space indentation for new Python code, `snake_case` functions/files, and `PascalCase` classes/message types. Follow surrounding style and keep changes focused. Bash scripts should quote paths and use `set -euo pipefail`.
-
-## Testing Guidelines
-
-Tests use Python `unittest`: name files `test_*.py` and methods `test_*`. Preserve mathematical, readiness, watchdog, mission, protocol, Nokov transform, and layout coverage; add relevant regression cases. Software checks do not establish ROS integration or hardware flight success; record hardware validations in `uav_system/docs/LOCAL_VALIDATION.md`.
-
-## Hardware & Configuration Boundaries
-
-Read `uav_system/docs/LOCAL_VALIDATION.md` before hardware work. Prevent duplicate camera/MAVROS2 processes. Keep `calibrated`/`verified` flags `false` until physically verified (including `nokov.yaml`). Starting Mission Executor can automatically request `OFFBOARD` and `ARM`: require explicit task authorization for flight actions, parameter writes, or firmware flashing.
+Use 4-space indentation for Python, `snake_case` functions/files, and `PascalCase` classes. Keep `nokov.yaml` `extrinsic.calibrated` and `world_alignment.verified` false until physically verified. Starting `mission_executor` automatically requests `OFFBOARD` and `ARM` once PX4 EKF2 local position is valid: require explicit task authorization for flight actions, parameter writes, or firmware flashing.

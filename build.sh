@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 if [[ "${ROS_VERSION:-2}" != 2 || "${CMAKE_PREFIX_PATH:-}" == *"/opt/ros/noetic"* ]]; then
   echo "请使用未加载 ROS 1 Noetic 的终端构建 ROS 2 Humble 工作区。" >&2
   exit 1

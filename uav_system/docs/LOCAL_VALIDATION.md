@@ -476,3 +476,53 @@ TAKEOFF 至 ABORTED 窗口共 2629 条原始 odom，最大非对称为 3.2526065
 
 - ROS 2 Humble 环境下尚未执行带桨/带电机起飞（如 `takeoff_hover_land`）或调试架姿态保持（`rig_attitude_hold`）；后续仍需按安全流程逐项取得当轮授权后验证。
 - `nokov_odometry` 已完成包结构、ARM64 `nokovpy-3.0.1` 导入及单元测试，尚未在动捕局域网（`10.1.1.198`，刚体 `imu1`）上实测在线推流与遮挡恢复；`uav_system/config/state_sources/nokov.yaml` 保持 `extrinsic.calibrated: false` 与 `world_alignment.verified: false`。
+---
+
+## ROS 2 Humble 极简架构重构与实机验证（2026-12）
+
+在保留已验证完整版于 Git Tag `ros2-humble-full-verified`（`ba18ff9`）的基础上，将 `uav_system` 精简为纯 Python（`ament_python`）、0 自定义 `.msg`、2 个运行时节点（`odom_bridge` + `mission_executor`）的位置环架构；移除 `flight_supervisor`、`px4_ev_observer`、`control_backend`、`state_source_manager`、`rig_attitude_hold` 及 `prepare_px4.py`，底层健康检查、融合门控与失控保护全部交由 PX4 原生负责。
+
+### 构建、单测与模拟验证
+
+- `./scripts/build.sh --packages-select uav_system`：`ament_python` 构建通过（~2 s）。
+- `bash uav_system/scripts/run_checks.sh`：16/16 核心单元测试通过（外参/杆臂/协方差 PSD、`MissionRunner` 状态机与人工接管/断连不重解锁保护、`nokov_odometry`、YAML/launch/布局检查）。
+- 隔离 ROS 2 mock 验证（`ROS_DOMAIN_ID=91`，`uav_system.launch.py state_source:=mock`）：`/uav/odom` 正常输出（`frame_id=odom, child_frame_id=base_link`），且 `mock` 源不向 `/mavros/odometry/out` 发布。
+
+### 实机双终端同时启动闭环验证（`propellerless_motor_check`）
+
+在未接电机/无桨的 Pixhawk 4 上同时拉起终端 1（`ros2 launch uav_system uav_system.launch.py state_source:=openvins`）与终端 2（`ros2 launch uav_system mission_executor.launch.py mission_source:=propellerless_motor_check`）：
+- `1.13 s`：已连飞控，自动等待 PX4 原生 `EstimatorStatus` 本地位置有效。
+- `19.07 s`：OpenVINS 初始化并经 `odom_bridge` 注入 PX4 EKF2 生效，进入地面稳定确认。
+- `20.59 s`：进入 `PRESTREAM`（2.0 s 预发位置保持目标）。
+- `22.60 s -> 22.64 s`：`SetMode(OFFBOARD)` 成功；PX4 进入 `MAV_STATE_STANDBY (3)` 后发送 `ARM`（`success=True result=0`）。
+- `23.10 s -> 33.13 s`：`armed=True, mode=OFFBOARD`，执行 `LINK_TEST` 满 `10.0 s`。
+- `33.13 s -> 34.10 s`：发送 `SetMode(AUTO.LAND)`，PX4 自动上锁（`armed=False`），任务进入 `DONE` 并输出 `MISSION SUCCESSFUL`；退出后零残留进程。
+### 近期系统修改思路与关键排障复盘
+
+1. **为什么整库迁移至 ROS 2 Humble 并扁平化目录**
+   - Jetson JetPack 6 官方原生仅支持 ROS 2 Humble，先前 ROS 1 Noetic 为本机源码编译，不利于迁移到其他 Jetson；先在 `9f811f4` 打 Tag `ros1-noetic-verified` 冻结基线，再将主分支整体切换为 ROS 2 Humble + MAVROS2。
+   - 取消二级 `src/`，扁平为 `uav_system/`、`perception/{open_vins,nokov}/`、`third_party/`；将大体积第三方 SDK 与 PX4 固件源码彻底移出 Git（`.gitignore` 排除 `third_party/`），并将带实机补丁的 OpenVINS 独立为子模块 `liuhestu/openvins_uav`，降低主仓体积与维护成本。
+
+2. **为什么将 `nokov` 独立为 `perception/nokov` (`nokov_odometry`) 并精简配置**
+   - 厂商 wheel `nokovpy-3.0.1` 占用顶层 Python 模块名 `nokov`，因此 ROS 2 包命名为 `nokov_odometry` 避免遮蔽。
+   - 动捕节点只负责读取 Seeker 刚体、转换 `mm -> m` 及发布标准 `body` 速度；外参 `T_SB` 与世界对齐 `T_AW` 统一收口到 `odom_bridge`，避免两端重复配置和变换冲突。
+
+3. **为什么把 6 节点重型架构精简为 2 节点纯 Python 位置环架构（核心设计边界）**
+   - **职责划分**：底层飞控控制、EKF2 融合检查、解锁预检（`HealthAndArmingChecks`）、失控保护（Failsafe）和落地自动上锁全部交给 **PX4 原生**负责；机载端只做 PX4 管不了的两件事：
+     1. `perception/` + `odom_bridge`：负责 VIO/动捕外参 `T_SB`、世界对齐 `T_AW`、杆臂速度与 NaN/跳变过滤，直发 `/mavros/odometry/out`；
+     2. `mission_executor`：直连 MAVROS2 位置环与模式/解锁服务执行具体任务。
+   - **砍掉的冗余与取舍**：移除 `flight_supervisor`、`px4_ev_observer`（原 ~587 行 + 3 个自定义 `.msg`）、`control_backend`（原 ~314 行中间代理）、`state_source_manager`（原 ~226 行子进程封装）、`rig_attitude_hold`（固定平移调试架姿态环，与位置环定位测试目标不同）和 `prepare_px4.py`；完整版保留在 Tag `ros2-humble-full-verified` 随时可查。后续若遇 EKF2 拒融，改用 QGC 或 `mavlink_shell.py` 查原生 uORB，不再常驻 NSH 文本轮询。
+   - **保留的最小安全底线**：`odom_bridge` 保留 `calibrated`/`verified` 与 `simulated` 门控（未标定或 `mock` 绝不注入 `/mavros/odometry/out`）；`mission_executor` 保留人工接管、断连或运行中意外上锁即锁存 `ABORTED` 且绝不自动重解锁。
+
+4. **双终端与配置驱动扩展思路（`fdbab00`）**
+   - 固定双终端入口：`uav_system.launch.py state_source:=<name>` 与 `mission_executor.launch.py mission_source:=<name>`，必要参数集中在 `config/state_sources/` 与 `config/mission/`。
+   - `uav_system.launch.py` 采用完全配置驱动（读取 YAML 的 `source.launch` 或 `source.node`），以后在 `perception/` 新增任意 VIO/动捕仓库，只需新增一份 `config/state_sources/<name>.yaml`，无需修改 Python 代码。
+
+5. **OpenVINS ROS 2 完整对齐思路（`cb61276`）**
+   - 实查确认 OpenVINS C++ 核心与此前 4 项修复（`StartupImuBuffer`、静止 ZUPT 发布、协方差快照、`realsense` 参数）均已覆盖 ROS 2 路径，但上游 ROS 2 launch 与 `ov_eval` 较简陋。
+   - 参考 `ltvio` 移植了 `ov_eval` 的 `pose_to_file` 与 `live_align_trajectory` ROS 2 节点，补齐 `subscribe.launch.py`（`dobag`/`dosave`/`dotime`/`dolivetraj`/RViz remap/`ParameterValue` 类型约束）与 ROS 2 QoS 格式的 `display_ros2.rviz`，并为 `subscribe_realsense.launch.py` 增加 `start_camera`、`config`/`config_path` 及默认空 `serial_no`。
+
+6. **实机联调关键排障记录（避免重复踩坑）**
+   - **Pixhawk 4 插 USB 约 3 秒断开**：先排查并加固 Jetson 软件侧（停用 `ModemManager` + `udev` 禁休眠），随后通过拔卡对照定位真正根因是 microSD 卡内残留 2022 年 Simulink `/etc/rc.txt`（覆盖 `rcS` 并设 `USE_IO no`）；格式化为 FAT32 后彻底恢复。后续硬件分工定为：桌面调试用 USB，正式上机用 TELEM2（USB-TTL）+ POWER1 独立供电。
+   - **ROS 2 `px4.launch` 命名空间污染**：`mavros/launch/px4.launch` 内部执行 `<push-ros-namespace namespace="mavros"/>` 且无外层分组；在 `uav_system.launch.py` 中直接同级 include 会把相机和 OpenVINS 推到 `/mavros/...` 下。必须用 `GroupAction(scoped=True)` 隔离每个 `IncludeLaunchDescription`。
+   - **双终端同时启动抢发 `ARM` 被拒（`result=1`）**：室内无 GPS 时，PX4 仅在切入 `OFFBOARD` 并完成 1 Hz 预检后才将 `system_status` 置为 `MAV_STATE_STANDBY (3)`；同时 MAVROS 启动下载 867 个参数期间会有约 2 s 遥测突发间隔。因此在 `mission_executor` 中等待 PX4 原生 `EstimatorStatus` 位置有效 + `system_status == 3` 后再发 `ARM`，并将遥测容忍窗口设为 `4.0 s`，双终端同时启动即可 34 s 内稳定闭环。

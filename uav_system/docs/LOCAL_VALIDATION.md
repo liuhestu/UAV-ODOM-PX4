@@ -459,7 +459,20 @@ TAKEOFF 至 ABORTED 窗口共 2629 条原始 odom，最大非对称为 3.2526065
 - PX4 融合观测：`ev.received=True`、`ev.fused=True`、`ev.reset_valid=True`（`single EKF instance 0: EV position/height fusion observed`）。
 - 系统门控：`ready=True`、`arm_ready=True`、`reasons=[]`、`armed=False`、`mode=AUTO.LOITER`、`EXT_LANDED=1`（`ON_GROUND`），退出后无残留进程。
 
+### 授权无桨/无电机全链路闭环验证（`propellerless_motor_check`）
+
+在确认飞控未接电机/无桨并获得当轮明确授权后，按双终端架构先后启动 `uav_system.launch.py state_source:=openvins fcu_url:=/dev/ttyACM0:57600 start_mission_executor:=false` 与 `mission_executor.launch.py mission_source:=propellerless_motor_check`，完整通过 Mission Executor → OFFBOARD → ARM → LINK_TEST → AUTO.LAND → DISARM 闭环：
+
+- `45.98 s`：基础链就绪（`ready=True`、`arm_ready=True`、`reasons=[]`），启动 Mission Executor。
+- `48.73 s -> 50.37 s`：`WAIT_SYSTEM` 确认鲜活 `ON_GROUND` 与本地位姿并开始 2.0 s 稳定等待。
+- `52.39 s`：进入 `PRESTREAM`（连续 2.5 s 预发送地面保持目标）。
+- `54.93 s -> 55.34 s`：进入 `WAIT_OFFBOARD`，Backend 转发 `SetMode(OFFBOARD)`，PX4 实际进入 `OFFBOARD`（`connected=True, armed=False, mode=OFFBOARD`）。
+- `55.40 s -> 56.34 s`：进入 `WAIT_ARM`，Backend 转发 `CommandBool(True)`（`MAVROS success=True result=0`），PX4 实际解锁（`armed=True, mode=OFFBOARD, system_status=4`）。
+- `56.39 s -> 66.42 s`：执行 `LINK_TEST` 满 `10.0 s`（对应 `duration_seconds: 10.0`），全程无就绪丢失或异常重置。
+- `66.42 s -> 67.35 s`：进入 `WAIT_LAND_MODE`，请求 `AUTO.LAND`，PX4 切换至 `AUTO.LAND` 并在地面自动上锁（`armed=False`）。
+- `67.36 s`：任务状态进入 `DONE` 并输出 `MISSION SUCCESSFUL`；停止后确认无残留进程。
+
 ### 当前未验证边界
 
-- ROS 2 Humble 环境下尚未执行解锁（ARM）、无桨电机检查（`propellerless_motor_check`）或任何实飞任务；需在当轮明确授权后再测试。
+- ROS 2 Humble 环境下尚未执行带桨/带电机起飞（如 `takeoff_hover_land`）或调试架姿态保持（`rig_attitude_hold`）；后续仍需按安全流程逐项取得当轮授权后验证。
 - `nokov_odometry` 已完成包结构、ARM64 `nokovpy-3.0.1` 导入及单元测试，尚未在动捕局域网（`10.1.1.198`，刚体 `imu1`）上实测在线推流与遮挡恢复；`uav_system/config/state_sources/nokov.yaml` 保持 `extrinsic.calibrated: false` 与 `world_alignment.verified: false`。

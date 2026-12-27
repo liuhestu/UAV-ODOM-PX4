@@ -72,11 +72,15 @@ def parse_axis_map(value, parameter_name="world_axis_map"):
     return matrix
 
 
+MAX_VALID_POS_MM = 100000.0  # Reject NOKOV 9999999.0 mm out-of-view sentinel (>100 m)
+
+
 def normalize_quaternion(quaternion):
     if not all(math.isfinite(v) for v in quaternion):
         return None
     norm = math.sqrt(sum(v * v for v in quaternion))
-    if norm < 1.0e-8:
+    # Real NOKOV quaternions have unit norm; lost-tracking frames emit (9999999, 9999999, 9999999, 1).
+    if norm < 0.5 or norm > 1.5:
         return None
     return [v / norm for v in quaternion]
 
@@ -154,9 +158,11 @@ def diagonal_covariance(linear_var, angular_var):
     return result
 
 
-def transform_pose(world_matrix, raw_pos_mm, raw_quat_xyzw):
+def transform_pose(world_matrix, raw_pos_mm, raw_quat_xyzw, max_abs_pos_mm=MAX_VALID_POS_MM):
     """Map raw SDK mm pose and xyzw quaternion into right-handed Z-up metres."""
     if not all(math.isfinite(v) for v in raw_pos_mm):
+        return None
+    if max(abs(v) for v in raw_pos_mm) > max_abs_pos_mm:
         return None
     quat = normalize_quaternion(raw_quat_xyzw)
     if quat is None:
@@ -181,7 +187,7 @@ class NokovOdometryNode(Node):
             )
 
         self.server_ip = str(self.declare_parameter("server_ip", "10.1.1.198").value)
-        self.rigid_body_name = str(self.declare_parameter("rigid_body_name", "imu1").value)
+        self.rigid_body_name = str(self.declare_parameter("rigid_body_name", "uav_jetson").value)
         self.rigid_body_id = int(self.declare_parameter("rigid_body_id", -1).value)
         world_map_param = list(self.declare_parameter("world_axis_map", ["x", "y", "z"]).value)
         self.world_matrix = parse_axis_map(world_map_param, "world_axis_map")

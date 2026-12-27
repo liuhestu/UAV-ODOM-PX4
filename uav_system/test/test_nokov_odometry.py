@@ -58,6 +58,10 @@ class NokovOdometryTests(unittest.TestCase):
         self.assertAlmostEqual(sum(v * v for v in quat), 1.0, places=6)
         self.assertIsNone(self.mod.transform_pose(world, (1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 0.0)))
         self.assertIsNone(self.mod.transform_pose(world, (float("nan"), 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)))
+        # NOKOV lost-tracking sentinel (9999999.0 mm / 9999999.0 quat)
+        self.assertIsNone(self.mod.transform_pose(world, (9999999.0, 9999999.0, 9999999.0), (9999999.0, 9999999.0, 9999999.0, 1.0)))
+        self.assertIsNone(self.mod.transform_pose(world, (9999999.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)))
+        self.assertIsNone(self.mod.transform_pose(world, (1000.0, 0.0, 0.0), (9999999.0, 0.0, 0.0, 1.0)))
 
     def test_rotation_vector_body_rate(self):
         r0 = self.mod.quaternion_to_matrix([0.0, 0.0, 0.0, 1.0])
@@ -74,6 +78,7 @@ class NokovOdometryTests(unittest.TestCase):
         self.assertEqual(node["package"], "nokov_odometry")
         self.assertEqual(node["executable"], "nokov_odometry_node")
         self.assertEqual(set(node["params"]), {"server_ip", "rigid_body_name", "world_axis_map"})
+        self.assertEqual(node["params"]["rigid_body_name"], "uav_jetson")
         self.assertEqual(cfg["input"]["topic"], "/nokov/odom")
         self.assertEqual(cfg["input"]["linear_velocity_frame"], "body")
         self.assertFalse(cfg["extrinsic"]["calibrated"])

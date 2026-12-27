@@ -8,7 +8,7 @@ source:
     name: nokov_odometry
     params:
       server_ip: "10.1.1.198"
-      rigid_body_name: "imu1"
+      rigid_body_name: "uav_jetson"
       world_axis_map: ["x", "y", "z"]
 input:
   topic: /nokov/odom

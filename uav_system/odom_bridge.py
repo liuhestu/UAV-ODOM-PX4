@@ -7,13 +7,15 @@ import time
 import numpy as np
 import yaml
 from uav_system.geometry import OdometryAdapter, rotation
+from uav_system.safety import FCU_TIMEOUT, GROUND_TIMEOUT, POSE_TIMEOUT, InputClock, claim
 
 try:
     import rclpy
     from ament_index_python.packages import get_package_share_directory
     from nav_msgs.msg import Odometry
+    from mavros_msgs.msg import ExtendedState, State
     from rclpy.node import Node
-    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 
     QOS_ODOM_IN = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=32, reliability=ReliabilityPolicy.RELIABLE)
     QOS_ODOM_OUT = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1, reliability=ReliabilityPolicy.RELIABLE)
@@ -25,7 +27,7 @@ except ImportError:  # Pure-Python unit tests without ROS 2 installed
 
 
 class OdomGate:
-    """Rate limiter, monotonic timestamp guard, and non-deadlocking jump filter."""
+    """Bound each step against the last accepted pose, even across rejected frames."""
 
     def __init__(
         self,
@@ -44,65 +46,56 @@ class OdomGate:
         self.stale_reset_seconds = float(stale_reset_seconds)
 
         self._last_pub_mono = -1e9
-        self._last_stamp_ns = None
-        self._last_pose = None  # (p_ab, R_cur, now_mono)
+        self._last_input = None
+        self._last_pose = None
 
     def should_process(self, now_mono):
-        return (now_mono - self._last_pub_mono) >= self.min_period
+        return now_mono - self._last_pub_mono >= self.min_period
 
-    def check_stamp(self, stamp_ns, now_mono):
-        if stamp_ns <= 0:
-            return True, ""
-        stale = (
-            self._last_pose is not None
-            and (now_mono - self._last_pose[2]) > self.stale_reset_seconds
-        )
-        if self._last_stamp_ns is not None and not stale and stamp_ns <= self._last_stamp_ns:
-            return False, f"non-monotonic stamp: {stamp_ns} <= {self._last_stamp_ns}"
-        return True, ""
-
-    def accept_pose(self, p_ab, R_cur, stamp_ns, now_mono):
-        if self._last_pose is None:
-            self._last_pose = (p_ab, R_cur, now_mono)
-            if stamp_ns > 0:
-                self._last_stamp_ns = stamp_ns
-            self._last_pub_mono = now_mono
-            return True, ""
-
-        prev_p, prev_R, prev_mono = self._last_pose
-        dt = now_mono - prev_mono
-        if dt > self.stale_reset_seconds:
-            # Re-anchor after a perception outage so the bridge never deadlocks.
-            self._last_pose = (p_ab, R_cur, now_mono)
-            if stamp_ns > 0:
-                self._last_stamp_ns = stamp_ns
-            self._last_pub_mono = now_mono
-            return True, f"re-anchored odom after {dt:.2f}s gap"
-
-        dt_eff = max(1e-3, dt)
-        dp = float(np.linalg.norm(p_ab - prev_p))
-        cos_ang = float(np.clip((np.trace(prev_R.T @ R_cur) - 1.0) * 0.5, -1.0, 1.0))
-        drot = float(math.acos(cos_ang))
-        pos_limit = max(self.max_pos_step, self.max_speed * dt_eff)
-        rot_limit = max(self.max_rot_step, self.max_omega * dt_eff)
-        if dp > pos_limit or drot > rot_limit:
-            return False, f"rejected odom jump: dp={dp:.3f}m (lim {pos_limit:.2f}) drot={drot:.3f}rad (lim {rot_limit:.2f})"
-
-        self._last_pose = (p_ab, R_cur, now_mono)
-        if stamp_ns > 0:
-            self._last_stamp_ns = stamp_ns
-        self._last_pub_mono = now_mono
-        return True, ""
+    def accept_pose(self, position, attitude, now, *, ground_at=-math.inf):
+        # Both DISARMED and ON_GROUND must have been observed during the input gap.
+        reset = (self._last_input is not None and self._last_input < ground_at <= now
+                 and now - self._last_input > self.stale_reset_seconds)
+        self._last_input = now
+        if self._last_pose is not None and not reset:
+            prev_p, prev_R = self._last_pose
+            dp = float(np.linalg.norm(position - prev_p))
+            cosine = (np.trace(prev_R.T @ attitude) - 1.0) * 0.5
+            angle = math.acos(float(np.clip(cosine, -1.0, 1.0)))
+            if dp > self.max_pos_step or angle > self.max_rot_step:
+                return False, f"rejected odom jump: dp={dp:.3f}m drot={angle:.3f}rad"
+        self._last_pose = (position, attitude)
+        self._last_pub_mono = now
+        return True, "re-anchored after a ground outage" if reset else ""
 
 
-def _load_source_config(state_source, config_override=""):
-    if config_override:
-        path = config_override
-    else:
+def load_source_config(state_source, config_override=""):
+    """Read the same source definition for launch and the odometry bridge."""
+    path = config_override
+    if not path:
         share = get_package_share_directory("uav_system")
         path = os.path.join(share, "config", "state_sources", f"{state_source}.yaml")
-    with open(path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f), path
+    path = os.path.abspath(os.path.expanduser(path))
+    with open(path, encoding="utf-8") as stream:
+        cfg = yaml.safe_load(stream)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("source"), dict):
+        raise ValueError(f"Missing source mapping in {path}")
+    source = cfg["source"]
+    if "launch" in source and "node" in source:
+        raise ValueError(f"Specify only one of source.launch and source.node in {path}")
+
+    # Check known drivers and topics, allowing renamed YAMLs and custom topic names.
+    spec = source.get("launch", source.get("node", {}))
+    topic = cfg.get("input", {}).get("topic", "")
+    if not isinstance(spec, dict) or not isinstance(topic, str) or not topic.strip():
+        raise ValueError(f"Invalid source definition or input.topic in {path}")
+    if state_source in ("openvins", "nokov"):
+        providers = {"ov_msckf": "openvins", "nokov_odometry": "nokov",
+                     "/ov_msckf/odomimu": "openvins", "/nokov/odom": "nokov"}
+        for value in (spec.get("package"), "/" + topic.lstrip("/")):
+            if value in providers and providers[value] != state_source:
+                raise ValueError(f"state_source={state_source} conflicts with {value} in {path}")
+    return cfg, path
 
 
 class OdomBridgeNode(Node):
@@ -110,7 +103,7 @@ class OdomBridgeNode(Node):
         super().__init__("odom_bridge")
         state_source = str(self.declare_parameter("state_source", "openvins").value)
         config_path = str(self.declare_parameter("source_config", "").value)
-        self.cfg, loaded_path = _load_source_config(state_source, config_path)
+        self.cfg, loaded_path = load_source_config(state_source, config_path)
         self.adapter = OdometryAdapter(self.cfg)
 
         self.simulated = bool(self.cfg["source"].get("simulated", False))
@@ -130,6 +123,10 @@ class OdomBridgeNode(Node):
             stale_reset_seconds=float(bridge.get("stale_reset_seconds", 1.0)),
         )
         self._last_warn_mono = -1e9
+        self._clock_guard = InputClock(self.get_clock())
+        self._disarmed_at = self._ground_at = -math.inf
+        self.create_subscription(State, "/mavros/state", self._state, qos_profile_sensor_data)
+        self.create_subscription(ExtendedState, "/mavros/extended_state", self._ground, qos_profile_sensor_data)
 
         self.canonical_pub = self.create_publisher(Odometry, "/uav/odom", QOS_ODOM_OUT)
         self.mavros_pub = (
@@ -148,6 +145,14 @@ class OdomBridgeNode(Node):
                 "Source extrinsic.calibrated or world_alignment.verified is false; "
                 "publishing /uav/odom only and blocking /mavros/odometry/out."
             )
+
+    def _state(self, msg):
+        at = self._clock_guard.sample("state", msg, FCU_TIMEOUT)
+        self._disarmed_at = at if at is not None and msg.connected and not msg.armed else -math.inf
+
+    def _ground(self, msg):
+        at = self._clock_guard.sample("ground", msg, GROUND_TIMEOUT)
+        self._ground_at = at if at is not None and msg.landed_state == 1 else -math.inf
 
     def _warn_throttled(self, message, period=2.0):
         now = time.monotonic()
@@ -169,10 +174,8 @@ class OdomBridgeNode(Node):
             )
             return
 
-        stamp_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
-        ok_stamp, stamp_reason = self.gate.check_stamp(stamp_ns, now_mono)
-        if not ok_stamp:
-            self._warn_throttled(stamp_reason)
+        if self._clock_guard.sample("odom", msg, POSE_TIMEOUT) is None:
+            self._warn_throttled("invalid, stale or out-of-order odometry timestamp")
             return
 
         p_raw = [msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z]
@@ -193,7 +196,13 @@ class OdomBridgeNode(Node):
             self._warn_throttled(f"rejected raw odom: {exc}")
             return
 
-        ok_pose, pose_note = self.gate.accept_pose(p_ab, rotation(q_ab), stamp_ns, now_mono)
+        if np.linalg.norm(v_b) > self.gate.max_speed or np.linalg.norm(w_b) > self.gate.max_omega:
+            self._warn_throttled("odometry velocity exceeds limits")
+            return
+        ground_at = -math.inf
+        if now_mono - self._disarmed_at <= FCU_TIMEOUT and now_mono - self._ground_at <= GROUND_TIMEOUT:
+            ground_at = min(self._disarmed_at, self._ground_at)
+        ok_pose, pose_note = self.gate.accept_pose(p_ab, rotation(q_ab), now_mono, ground_at=ground_at)
         if not ok_pose:
             self._warn_throttled(pose_note)
             return
@@ -217,6 +226,11 @@ class OdomBridgeNode(Node):
 
 
 def main(args=None):
+    with claim("odom_bridge"):
+        _run(args)
+
+
+def _run(args):
     rclpy.init(args=args)
     node = OdomBridgeNode()
 

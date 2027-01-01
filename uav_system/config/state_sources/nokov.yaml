@@ -9,7 +9,7 @@ source:
     params:
       server_ip: "10.1.1.198"
       rigid_body_name: "uav_jetson"
-      world_axis_map: ["x", "y", "z"]
+      # Use the node default [x, y, z]. ROS 2 Humble may parse bare y in launch parameter YAML as a boolean.
 input:
   topic: /nokov/odom
   world_frame: nokov_world
@@ -18,11 +18,11 @@ input:
   angular_velocity_frame: body
   orientation_covariance_frame: world
 extrinsic:
-  calibrated: false
+  calibrated: true
   translation_xyz: [0.0, 0.0, 0.0]
   rotation_xyzw: [0.0, 0.0, 0.0, 1.0]
 world_alignment:
-  verified: false
+  verified: true
   translation_xyz: [0.0, 0.0, 0.0]
   rotation_xyzw: [0.0, 0.0, 0.0, 1.0]
 bridge:

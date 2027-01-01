@@ -1,150 +1,122 @@
 """Terminal 1: base data chain (config-driven perception source + lean MAVROS2 + odom_bridge)."""
-import glob
-import os
-import yaml
+from pathlib import Path
+
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, LogInfo, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, GroupAction, IncludeLaunchDescription, LogInfo, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_xml.launch_description_sources import XMLLaunchDescriptionSource
 
-# Only load the core MAVROS2 plugins required for PX4 EV fusion, Offboard position loop, and recording.
+from uav_system.dataset_recorder import resolve_camera_profile
+from uav_system.fcu_serial import resolve_fcu_url
+from uav_system.odom_bridge import load_source_config
+from uav_system.safety import claim, claim_serial
+
+
 MAVROS_PLUGIN_ALLOWLIST = [
-    "sys_status",
-    "sys_time",
-    "command",
-    "local_position",
-    "imu",
-    "odometry",
-    "setpoint_position",
-    "rc_io",
+    "sys_status", "sys_time", "command", "local_position",
+    "imu", "odometry", "setpoint_position", "rc_io",
 ]
 
 
 def _is_true(value):
-    return str(value).strip().lower() in ("true", "1", "yes", "on")
+    flag = value.strip().lower()
+    if flag not in ("true", "1", "yes", "on", "false", "0", "no", "off"):
+        raise ValueError(f"Invalid boolean launch argument: {value!r}")
+    return flag in ("true", "1", "yes", "on")
 
 
-def _detect_fcu_url(requested):
-    req = str(requested).strip()
-    if req and req.lower() != "auto":
-        return req
-    px4_by_id = sorted(
-        glob.glob("/dev/serial/by-id/*PX4*")
-        + glob.glob("/dev/serial/by-id/*3D_Robotics*")
-        + glob.glob("/dev/serial/by-id/*Pixhawk*")
-    )
-    if px4_by_id:
-        return f"{os.path.realpath(px4_by_id[0])}:57600"
-    acms = sorted(glob.glob("/dev/ttyACM*"))
-    if acms:
-        return f"{acms[0]}:57600"
-    usbs = sorted(glob.glob("/dev/ttyUSB*"))
-    if usbs:
-        return f"{usbs[0]}:921600"
-    raise RuntimeError(
-        "No FCU serial device found (/dev/ttyACM* or /dev/ttyUSB*). "
-        "Connect Pixhawk via USB or TELEM2 USB-TTL, or pass fcu_url:=<url> explicitly."
-    )
+def _mavros_actions(url, gcs_url, quiet):
+    config = Path(get_package_share_directory("mavros")) / "launch/px4_config.yaml"
+    gcs_note = f", gcs_url={gcs_url}" if gcs_url else ""
+    count = len(MAVROS_PLUGIN_ALLOWLIST)
+    return [
+        LogInfo(msg=f"[uav_system] Using FCU URL: {url}{gcs_note} (lean MAVROS2 plugins: {count})"),
+        Node(
+            package="mavros", executable="mavros_node", namespace="mavros", output="screen",
+            ros_arguments=["--log-level", "mavros.sys:=fatal"] if quiet else [],
+            parameters=[str(config), {
+                "fcu_url": url, "gcs_url": gcs_url,
+                "tgt_system": 1, "tgt_component": 1, "fcu_protocol": "v2.0",
+                "plugin_denylist": ["*"], "plugin_allowlist": MAVROS_PLUGIN_ALLOWLIST,
+            }],
+        ),
+    ]
 
 
-def _launch_source_action(spec):
-    pkg_share = get_package_share_directory(spec["package"])
-    launch_path = os.path.join(pkg_share, "launch", spec["file"])
-    if not os.path.isfile(launch_path):
-        raise RuntimeError(f"Source launch file not found: {launch_path}")
-    src = (
-        PythonLaunchDescriptionSource(launch_path)
-        if launch_path.endswith(".py")
-        else XMLLaunchDescriptionSource(launch_path)
-    )
+def _source_action(source, enable_color):
+    if "node" in source:
+        spec = source["node"]
+        return Node(
+            package=spec["package"], executable=spec["executable"],
+            name=spec.get("name", spec["executable"]), output="screen",
+            parameters=[spec.get("params") or {}],
+        )
+    if "launch" not in source:
+        raise ValueError("State source config must define source.launch or source.node")
+    spec = source["launch"]
+    path = Path(get_package_share_directory(spec["package"])) / "launch" / spec["file"]
+    if not path.is_file():
+        raise RuntimeError(f"Source launch file not found: {path}")
+    loader = PythonLaunchDescriptionSource if path.suffix == ".py" else XMLLaunchDescriptionSource
     args = {
-        str(k): (str(v).lower() if isinstance(v, bool) else str(v))
+        str(k): str(v).lower() if isinstance(v, bool) else str(v)
         for k, v in (spec.get("args") or {}).items()
     }
-    return GroupAction(
-        scoped=True,
-        actions=[IncludeLaunchDescription(src, launch_arguments=args.items())],
-    )
+    if enable_color:
+        args["enable_color"] = "true"
+    launch = IncludeLaunchDescription(loader(str(path)), launch_arguments=args.items())
+    return GroupAction(scoped=True, actions=[launch])
 
 
-def _node_source_action(spec):
-    return Node(
-        package=spec["package"],
-        executable=spec["executable"],
-        name=spec.get("name", spec["executable"]),
-        output="screen",
-        parameters=[spec.get("params") or {}],
-    )
+def _record_action(source, path, start_aux, mode, camera, tag, output_dir):
+    # Keep optional recorder failures isolated from the flight launch service.
+    cmd = [
+        "ros2", "launch", "uav_system", "record_flight.launch.py",
+        f"mode:={mode}", f"state_source:={source}", f"source_config:={path}",
+        f"camera:={camera}", f"start_aux:={str(start_aux).lower()}",
+    ]
+    if tag:
+        cmd.append(f"tag:={tag}")
+    if output_dir:
+        cmd.append(f"output_dir:={output_dir}")
+    return ExecuteProcess(cmd=cmd, output="screen", sigterm_timeout="20.0")
 
 
 def _launch_setup(context):
-    val = lambda key: LaunchConfiguration(key).perform(context)
+    def val(key):
+        return LaunchConfiguration(key).perform(context)
+
     state_source = val("state_source")
-    source_config = val("source_config")
-    fcu_url_arg = val("fcu_url")
+    cfg, path = load_source_config(state_source, val("source_config"))
+    source = cfg["source"]
+    simulated = bool(source.get("simulated", False))
     start_source = _is_true(val("start_source"))
-    start_mavros = _is_true(val("start_mavros"))
+    record = _is_true(val("record"))
+    mode, camera = val("record_mode"), val("camera")
+    enable_color = False
+    if record:
+        _, use_color, _ = resolve_camera_profile(camera)
+        enable_color = state_source == "openvins" and mode in ("dataset", "all") and use_color
 
-    uav_share = get_package_share_directory("uav_system")
-    cfg_path = source_config or os.path.join(uav_share, "config", "state_sources", f"{state_source}.yaml")
-    if not os.path.isfile(cfg_path):
-        raise RuntimeError(f"State source config not found: {cfg_path}")
-    with open(cfg_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-
-    src_cfg = cfg["source"]
-    simulated = bool(src_cfg.get("simulated", False))
+    # Hold ownership in the launch process until all children have exited.
+    context.uav_stack_lock = claim("terminal1")
     actions = []
-
-    if start_mavros and not simulated:
-        fcu_url = _detect_fcu_url(fcu_url_arg)
-        mavros_share = get_package_share_directory("mavros")
-        px4_config_yaml = os.path.join(mavros_share, "launch", "px4_config.yaml")
-        actions.append(LogInfo(msg=f"[uav_system] Using FCU URL: {fcu_url} (lean MAVROS2 plugins: {len(MAVROS_PLUGIN_ALLOWLIST)})"))
-        actions.append(
-            Node(
-                package="mavros",
-                executable="mavros_node",
-                namespace="mavros",
-                output="screen",
-                parameters=[
-                    px4_config_yaml,
-                    {
-                        "fcu_url": fcu_url,
-                        "gcs_url": "",
-                        "tgt_system": 1,
-                        "tgt_component": 1,
-                        "fcu_protocol": "v2.0",
-                        "plugin_denylist": ["*"],
-                        "plugin_allowlist": MAVROS_PLUGIN_ALLOWLIST,
-                    },
-                ],
-            )
-        )
-
+    if _is_true(val("start_mavros")) and not simulated:
+        url = resolve_fcu_url(val("fcu_url"))
+        context.uav_serial_lock = claim_serial(url)
+        actions.extend(_mavros_actions(url, val("gcs_url").strip(), _is_true(val("quiet_fcu_events"))))
     if start_source:
-        if "launch" in src_cfg:
-            actions.append(_launch_source_action(src_cfg["launch"]))
-        elif "node" in src_cfg:
-            actions.append(_node_source_action(src_cfg["node"]))
-        else:
-            raise RuntimeError(f"State source config must define source.launch or source.node: {cfg_path}")
-
-    actions.append(
-        Node(
-            package="uav_system",
-            executable="odom_bridge",
-            name="odom_bridge",
-            output="screen",
-            parameters=[{
-                "state_source": state_source,
-                "source_config": cfg_path,
-            }],
-        )
-    )
+        actions.append(_source_action(source, enable_color))
+    actions.append(Node(
+        package="uav_system", executable="odom_bridge", name="odom_bridge", output="screen",
+        parameters=[{"state_source": state_source, "source_config": path}],
+    ))
+    if record:
+        actions.append(_record_action(state_source, path, start_source and not simulated,
+                                      mode, camera, val("tag"), val("output_dir")))
     return actions
 
 
@@ -157,7 +129,22 @@ def generate_launch_description():
             default_value="auto",
             description="auto (detect USB /dev/ttyACM* or TELEM2 /dev/ttyUSB*) or explicit MAVROS2 fcu_url",
         ),
+        DeclareLaunchArgument(
+            "gcs_url",
+            default_value="",
+            description="Optional MAVROS2 gcs_url to bridge MAVLink to QGC over WiFi (e.g. udp://@10.1.1.110:14550)",
+        ),
         DeclareLaunchArgument("start_source", default_value="true", description="Launch perception source"),
         DeclareLaunchArgument("start_mavros", default_value="true", description="Launch MAVROS2"),
+        DeclareLaunchArgument(
+            "quiet_fcu_events",
+            default_value="true",
+            description="Silence noisy mavros.sys FCU EVENT logs when QGC/PX4 1.17 is connected",
+        ),
+        DeclareLaunchArgument("record", default_value="true", choices=["true", "false"]),
+        DeclareLaunchArgument("record_mode", default_value="flight", choices=["flight", "dataset", "all"]),
+        DeclareLaunchArgument("camera", default_value="infra_imu", description="Dataset camera profile"),
+        DeclareLaunchArgument("tag", default_value="", description="Recording session prefix"),
+        DeclareLaunchArgument("output_dir", default_value="", description="Recording root directory"),
         OpaqueFunction(function=_launch_setup),
     ])

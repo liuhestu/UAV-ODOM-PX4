@@ -526,3 +526,122 @@ TAKEOFF 至 ABORTED 窗口共 2629 条原始 odom，最大非对称为 3.2526065
    - **Pixhawk 4 插 USB 约 3 秒断开**：先排查并加固 Jetson 软件侧（停用 `ModemManager` + `udev` 禁休眠），随后通过拔卡对照定位真正根因是 microSD 卡内残留 2022 年 Simulink `/etc/rc.txt`（覆盖 `rcS` 并设 `USE_IO no`）；格式化为 FAT32 后彻底恢复。后续硬件分工定为：桌面调试用 USB，正式上机用 TELEM2（USB-TTL）+ POWER1 独立供电。
    - **ROS 2 `px4.launch` 命名空间污染**：`mavros/launch/px4.launch` 内部执行 `<push-ros-namespace namespace="mavros"/>` 且无外层分组；在 `uav_system.launch.py` 中直接同级 include 会把相机和 OpenVINS 推到 `/mavros/...` 下。必须用 `GroupAction(scoped=True)` 隔离每个 `IncludeLaunchDescription`。
    - **双终端同时启动抢发 `ARM` 被拒（`result=1`）**：室内无 GPS 时，PX4 仅在切入 `OFFBOARD` 并完成 1 Hz 预检后才将 `system_status` 置为 `MAV_STATE_STANDBY (3)`；同时 MAVROS 启动下载 867 个参数期间会有约 2 s 遥测突发间隔。因此在 `mission_executor` 中等待 PX4 原生 `EstimatorStatus` 位置有效 + `system_status == 3` 后再发 `ARM`，并将遥测容忍窗口设为 `4.0 s`，双终端同时启动即可 34 s 内稳定闭环。
+
+### 补充：近期实机联调踩坑与优化验收（2026-12）
+
+1. **RealSense D435i 驱动与环境变量坑**
+   - 上游 `rs_launch.py` 会静默丢弃 `depth_module.emitter_enabled`、`auto_exposure_limit*`、`global_time_enabled` → 已改为直接启动 `realsense2_camera_node`；
+   - `source /opt/ros/humble/setup.bash` 会覆盖 `LD_LIBRARY_PATH`，导致加载不到 RSUSB 版 `librealsense2.so.2.58`（无 IMU 流）→ 已在 `subscribe_realsense.launch.py` 与 `record_flight.launch.py` 内通过 `additional_env` 自动前置注入 `RSUSB_LIB_DIR`；
+   - 增加 `realsense2_camera_node` 在线检测，后台已运行时 OpenVINS 自动跳过复用。
+
+2. **Linux 15 字符进程名（`comm`）截断坑**
+   - `realsense2_camera_node`（→ `realsense2_came`）与 `run_subscribe_msckf`（→ `run_subscribe_m`）会被内核 `comm` 截断导致查重误判；现改为扫描 `/proc/<pid>/cmdline` 进行精确匹配。
+
+3. **性能瘦身与独立分包录制**
+   - `uav_system.launch.py` 改为直启精简 `mavros_node`（8 插件白名单：`sys_status` / `sys_time` / `command` / `local_position` / `imu` / `odometry` / `setpoint_position` / `rc_io`），CPU `93.8% → 16.8%`，内存 `196 MB → 74 MB`；
+   - `odom_bridge.py` 增加前置限频 `OdomGate` 与防死锁跳变门控（1.0 s 过期重锚），CPU `44.3% → 4.0%`；
+   - 新增独立录制入口 `record_flight.launch.py`（`mode:=auto` 自动识别 `dataset`/`flight`，`2 GiB` 切分 `.db3`，`15 s` 刷盘超时保护）。
+
+4. **NOKOV 动捕网络冲突与越界哨兵值**
+   - 有线网原 `10.1.1.x` 与动捕 WiFi 冲突 → 有线迁移至 `10.10.50.50/51`（`never-default yes`），WiFi 固定 `10.1.1.51/24`（关省电）直连 Seeker `10.1.1.198`（`100.0 Hz`）；
+   - 刚体遮挡/出视野时 SDK 输出 `9999999.0 mm` 哨兵坐标与非法四元数 → 已在 `nokov_odometry_node.py` 增加坐标哨兵拦截、四元数范数 `[0.5, 1.5]` 校验、冻结帧检测与启动重试；刚体名对齐 `uav_jetson`。
+
+5. **TELEM2 双电池上电倒灌**
+   - TELEM2（USB-TTL 仅接 TX/RX/GND）在**先开 Jetson 再开 PX4** 时可能微弱倒灌飞控，导致偶发未正常冷启动；确立“先 PX4 后 Jetson”上电顺序，并新增仅上锁生效的软重启脚本 `uav_system/script/reboot_px4.py --wait`（实机已验证）。
+
+6. **PX4 1.17 安全参数持久化与 TELEM2 一键链路验收**
+   - 飞控已写入并经重启复读确认：`CBRK_FLIGHTTERM=0`、`FD_ACT_EN=1`、`FD_FAIL_R=80`、`FD_FAIL_P=80`、`FD_FAIL_R_TTRI=1.0`、`FD_FAIL_P_TTRI=1.0`、`COM_RC_OVERRIDE=0`、`COM_OBL_RC_ACT=4`、`NAV_RCL_ACT=3`、`COM_DISARM_LAND=2.0`、`MPC_LAND_SPEED=0.45`；
+   - `uav_system/script/check_data_chain.py`（默认 `--source openvins`，可选 `--source nokov`）实机通过（TELEM2 + D435i）：`12 正常 | 1 需检查 (rc/in 0.0 Hz) | 0 异常`，OpenVINS 初始化耗时 `12.27 s`，`att/vh/ph/vv=1/1/1/1`，退出零残留。
+
+7. **ROS 2 扁平包构建坑**
+   - `uav_system` 采用扁平 `package_dir={"uav_system": "."}` 结构，不支持 `colcon build --symlink-install`，构建必须使用普通 `./build.sh`。
+
+---
+
+## Jetson、D435i 与 PX4 1.17 地面联调复查（2026-12-31 至 2027-01-01）
+
+时间按 Jetson 本机日志记录。开发机通过 SSH 访问 `jetson-uav`，Jetson 通过 CP2102（`/dev/ttyUSB0:921600`）连接 PX4 的 TELEM2。以下记录涵盖前期交接、修复前复现和修复后验收。飞控与电调断电后，后续测试使用独立供电的 Jetson、D435i 和隔离的 ROS 2 域。
+
+**当前验证范围**　主仓库与 OpenVINS 子模块已构建，26 项离线测试通过。真实相机重复启动、录包及两种时钟回放均通过。卸桨手动解锁闭环有前期成功日志；新增接管保护只完成离线和模拟验证。动力系统的 6S 兼容性和持续提示音来源仍待核实。
+
+### 1. 前期故障与恢复记录
+
+| 现象 | 定位依据 | 处理与结果 |
+|---|---|---|
+| OpenVINS 首次出流需 17–28 s，偶发超过 30 s | 前期抓到 RSUSB 开启 `global_time_enabled` 后，双目首帧超前 9–18 s，次帧恢复到约 +0.011 s。首帧写入 `camera_last_timestamp[0]` 后，频率限制连续丢弃正常帧。并开 848×480@30 Hz RGB 时还观察到左目掉帧。 | 增加未来帧过滤，VIO 默认 `enable_color=false`，自检仅在有彩色流时统计 RGB。交接记录中两轮 `check_data_chain.py` 为 9.65 s、9.42 s，均 12/12 通过。此时尚未默认重置相机。 |
+| `WAIT_ARM` 拨 SWA 被拒 | 交接解码的 `EVENT 12420351` 对应 `Commander.cpp` 的 “switch to manual mode first”。原流程先切 OFFBOARD，PX4 1.17 拒绝此时通过 RC 开关解锁。 | 手动路径在 STABILIZED 等待解锁，确认 `armed=True` 后申请 OFFBOARD。显式自动解锁路径仍先确认 OFFBOARD。 |
+| 6S 电池实测约 23.5 V，飞控显示约 43.0 V | 交接记录显示 QGC 重置后 `BAT1_V_DIV` 回到 18.1。MAVROS 日志中 `EVENT 15602498` 的故障原因字段对应电池过压。 | 前期将分压系数校准到 9.8776，重启后读到 23.53 V、`faults=0`、`system_status=3`。本轮经 TELEM2 只读复核。 |
+| ROS 环境切换后找不到工作区 | `ros 2` 调用 `_uav_select_ros 2` 清理环境，原先只恢复了 `yahboom_ws`。 | 已核对 `~/.bashrc` 在该分支按顺序加载 Humble、`yahboom_ws` 和 `uav_odom_px4/install/setup.bash`。 |
+| TELEM2 无有效心跳 | 前期发现一块 USB-TTL 的 3.3 V 与 GND 短路发热，换件后还遇到三孔插头反插。复查时另一轮采样在 57600 至 921600 五档速率均只见 `07 1c fe` 重复字节，MAVLink 校验失败。 | 前期更换故障转接器、纠正接线并重插 USB。后续在 921600 收到 PX4 系统 1、组件 1 的有效心跳并完成参数回读。 |
+| ROS 节点启动卡住、重复占用设备 | 交接记录发现多套残留进程及 Fast DDS 共享内存锁。 | 前期清理残留进程和失效锁后恢复。本轮按测试进程组检查退出情况。 |
+| QGC 重置后 TELEM2、模式槽等配置丢失 | 前期曾读到 `MAV_1_CONFIG=0`，室内磁干扰也曾影响预检。 | 前期恢复串口、模式槽及室内磁力计配置。当前值见第 5 节。 |
+
+### 2. 手动解锁、飞手接管与中止
+
+前期卸桨任务日志 `~/.ros/log/python3_108158_1798736303815.log` 记录了 `auto_arm=False` 的完整成功流程。进入 `WAIT_ARM` 后约 17.45 s 检测到解锁，约 1.02 s 后进入 `LINK_TEST`，保持 10.0 s 后请求 `AUTO.LAND`，收到 `DISARM success=True result=0`，最终输出 `DONE / MISSION SUCCESSFUL`。
+
+复查时将异常输入直接送入 `uav_system/mission_executor.py` 的 `MissionRunner`，发现正常流程未覆盖以下情况。
+
+| 修复前复现 | 当前行为 |
+|---|---|
+| 在 `WAIT_ARM` 等待期间，位姿丢失、EKF 无效、报告 IN_AIR 或位置从原点移至 (2, 1, 0) m，仍可能用旧目标请求 OFFBOARD。 | 预发和切换前持续检查 EKF、位姿与 ON_GROUND。使用最新有效位姿发布保持点，累计偏移以预发起点为基准。超过 0.25 m 或偏航变化超过 15° 时，手动路径上锁期间退回 `WAIT_FCU` 重新确认并预发；已解锁且仍在手动模式时中止；已解锁且进入 OFFBOARD 时请求降落。 |
+| 4.0 s 首次请求 OFFBOARD，5.1 s 模拟切至 AUTO.LAND、6.2 s 切至 POSCTL，程序两次重发 OFFBOARD。 | 手动路径必须从 STABILIZED 进入，且只请求一次 OFFBOARD。收到接管信号或意外模式后锁存 `ABORTED`，停止发布目标和请求模式。 |
+| 模式确认超时后任务已退出，飞控仍可能处于解锁状态。 | 等待 OFFBOARD 确认上限 8 s。中止后持续报告 `FCU=ARMED/DISARMED/UNKNOWN` 及最近模式。任务中止与实际上锁分别确认。 |
+| 配置省略 `auto_arm` 时原默认值为 true；异常降落后可能误报成功。 | 配置缺省和状态机构造默认均为 false。任务中位姿或估计器失效会请求降落，带故障原因的降落完成后保留中止结果。 |
+
+按本机遥控器映射，手动路径在预发后检测到 SWB（CH5 ≥ 1250 µs）切档即中止。两种解锁路径均监测 SWD（CH7 ≥ 1500 µs）。隔离 ROS 2 测试向已安装节点注入短脉冲，在下一次 20 Hz 控制循环前恢复开关，仍能锁存中止。模拟服务记录中只有首次 OFFBOARD 请求，中止后无新增目标或解锁指令。
+
+**操作手册更正**　实机 `COM_DISARM_MAN=1`，Stabilized 等手动推力模式下空中拨回 SWA 可能立即停桨。`COM_KILL_DISARM=5 s`，SWD Kill 立即停止电机输出，在飞控上锁前解除 Kill 可能重新启动电机。软件观察到的 RC 状态受遥测延迟影响。[PX4 1.17 安全机制](https://docs.px4.io/v1.17/en/config/safety) · [Commander 解锁与上锁检查](https://github.com/PX4/PX4-Autopilot/blob/v1.17.0/src/modules/commander/Commander.cpp)
+
+### 3. D435i 重复启动与 OpenVINS 时间戳
+
+**复现**　相机驱动已加载 `/home/jetson/px4_openvins_exp/rsusb_install/lib/librealsense2.so.2.58.4`。日志报告双目、Accel、Gyro 已启用并打印 `RealSense Node Is Up!`，部分启动仍只有双目图像。两轮分别观察 23 s、31 s，均未收到 VIO。另一次 17 s 采样左右目各 295 帧，原始加速度、陀螺仪和合并 IMU 均为 0 条。
+
+**对照**　单独重置 D435i USB 后，约 9.38 s 收到 IMU，11.63 s 收到第一条 VIO。驱动正常退出再启动，IMU 断流复现。重置后 USB 电源状态为 `on / active`，退出后观察到 `auto / suspended`。电源状态与断流的因果关系仍待验证。
+
+**修复与结果**
+
+- `ov_msckf/launch/subscribe_realsense.launch.py` 和 `uav_system/launch/record_flight.launch.py` 在新启相机时默认 `initial_reset:=true`，复用现有驱动时跳过重置。启用重置后两次从启动到首次收到 `/ov_msckf/odomimu` 分别为 **18.26 s、18.27 s**，IMU 均在约 15.96 s 出流。这里计时包含相机重置，前期 9.65 s、9.42 s 来自另一配置下的全链路自检。
+- `ov_msckf/src/ros/ROS2Visualizer.cpp` 对实时相机和 IMU 拒收超前节点时钟超过 1 s 的样本。启动阶段若相机时间回退超过 1 s，仅在 IMU 连续窗口尚未接纳且新帧晚于已处理图像时，清除该相机队列内的未来帧。窗口接纳后拒绝非递增 IMU 和大幅回退的图像，避免倒序更新。
+- 旧门控函数单测复现了仿真时钟落后时误丢帧、旧包首帧异常绕过墙钟检查、初始化后回退仍放行等边界。`subscribe.launch.py dobag:=true` 现自动关闭墙钟比较，`use_sim_time:=true` 同步发布 `/clock`。外部播放器可显式设 `live_clock_guard:=false`。同一实录包分别以两种时钟回放，均有初始化成功日志和里程计输出。跨时间段回退或循环回放需重启估计器。
+- 构建 `ov_msckf` 成功，链接器提示系统 `cv_bridge` 依赖的 OpenCV 4.5 与本机 4.10 存在潜在冲突。部分 Ctrl+C 退出日志显示 OpenVINS 返回 `-2`（SIGINT），退出后检查无测试进程残留。
+
+### 4. 录包、自检与重启工具
+
+- **录包就绪检查**　旧版新开相机固定等 9 s，复用时立即开录。一次实测双目到 9.29 s、IMU 到 9.38 s 才出流。另有 SQLite 包只包含双目数据，录制进程仍正常退出。新版 `camera_ready.py` 要求双目和 IMU 时间戳新鲜、递增，连续出流至少 0.5 s。自行启动 D435i 时还检查 RGB。复用默认 OpenVINS 时 RGB 关闭。`record_delay_sec:=auto` 按数据就绪开录，数值指定最短等待，`camera_timeout_sec` 默认 30 s。
+- **录包验收**　检查实际 SQLite 消息，独立启动一轮左右目各 120 帧、RGB 119 帧、IMU 796 条。复用相机一轮左右目各 216 帧、IMU 1439 条。上述传感器样本均未见时间戳回退。提前 Ctrl+C 测试覆盖新启相机和等待外部相机两条路径，均无空会话目录和进程残留。缺流超时返回非零，未生成录包。
+- **自检假阳性**　原 `script/check_data_chain.py` 在心跳和 EKF2 采样频率均为 0 Hz 时仍可沿用预热缓存，复现了“12 正常”。现进入采样窗口时清空缓存，检查窗口内消息、末次接收时间和启动进程状态。
+- **重启误报**　原 `script/reboot_px4.py` 在模拟服务返回 `success=False, result=2` 时仍返回 0。现 MAVROS 路径检查新鲜、已连接且上锁的状态及服务响应，`--wait` 观察断开与恢复。直连路径检查串口占用、PX4 心跳来源与上锁状态，按系统、组件和命令匹配 ACK。5 种 MAVROS 模拟场景验证了已解锁、断连、过期、拒绝、接受分支。修复后未对真实飞控发出重启命令。
+
+### 5. PX4 1.17 参数回读与持续提示音
+
+下表为动力系统断电前经 TELEM2 读取的现场快照。参数恢复、校准和重启复读来自前期交接，本次复查只读取飞控状态与配置。
+
+| 项目 | 实机回读 |
+|---|---|
+| TELEM2 | `MAV_1_CONFIG=102`、`MAV_1_MODE=2`、`SER_TEL2_BAUD=921600` |
+| EKF2 与传感器 | `EKF2_EV_CTRL=11`、`EKF2_HGT_REF=3`、`EKF2_MULTI_IMU=0`、`SENS_IMU_MODE=1`、`SYS_HAS_MAG=0`、`EKF2_MAG_TYPE=5` |
+| 电池 | `BAT1_V_DIV≈9.8776`、`BAT1_N_CELLS=6` |
+| 失联与降落 | `COM_OF_LOSS_T=1.0`、`COM_OBL_RC_ACT=4`、`COM_RC_LOSS_T=0.5`、`NAV_RCL_ACT=3`、`MPC_LAND_SPEED=0.45`、`COM_DISARM_LAND=2.0`、`COM_DISARM_PRFLT=10.0` |
+| 失效检测 | `CBRK_FLIGHTTERM=0`、`FD_ACT_EN=1`、`FD_FAIL_R=80`、`FD_FAIL_P=80`、`FD_FAIL_R_TTRI=1.0`、`FD_FAIL_P_TTRI=1.0` |
+| 遥控器 | `RC_MAP_FLTMODE=5`、`RC_MAP_ARM_SW=6`、`RC_MAP_KILL_SW=7`、`COM_RC_OVERRIDE=0`、`COM_DISARM_MAN=1`、`COM_KILL_DISARM=5.0` |
+| 模式与输出 | `COM_FLTMODE1..6=8,8,2,2,11,11`（自稳、定点、降落各两槽），`PWM_AUX_FUNC1..4=101,102,103,104`、`PWM_MAIN_FUNC1..4=0,0,0,0`、`PWM_AUX_TIM0=-4` |
+
+现场反馈持续鸣响，机身无明显发热。PX4 报告 `STANDBY`、`ON_GROUND`、`armed=False`，遥控器 8 通道正常，电池约 23.2–23.5 V、余量约 67%，`warning=0`、`faults=0`。两次读取 `tune_control` 均显示最后命令为约 15 分钟前的开机音（`tune_id=1`）。`dshot status` 显示 AUX 1–4 已初始化，输出均为上锁值 0，`esc_status` 从未发布。电调零油门寻机音是候选解释，现场缺少电调型号、鸣响节奏和遥测证据。随后已断开飞控与电调电源。
+
+### 6. 回归测试与待验证事项
+
+在 Jetson 工作区根目录运行以下离线测试。修复前系统逻辑 15 项、NOKOV 4 项通过。补充异常分支后共 **26/26 通过**。
+
+```bash
+cd /home/jetson/uav_odom_px4
+PYTHONPATH=.:perception/nokov python3 -m unittest -v \
+  uav_system/script/check_system_logic.py uav_system/script/test_nokov_odometry.py
+```
+
+`uav_system` 普通构建通过，已比对安装目录中的任务执行器、录包入口和相机检查程序与源码一致。README 和 AGENTS 已更新测试路径。主仓库与子模块分别通过 `git diff --cached --check`，子模块已取消暂存并忽略 `__pycache__/*.pyc`。
+
+- **动力供电**　机主确认使用 6S。所给 F230 V6C 手册列出的配套电池为 4S（标称 14.8 V，充电限制 16.8 V）。现场底板与电调的额定输入范围仍需按实物型号核实，确认前保持动力断电。飞控电压读数只能用于核对测量情况。[原厂规格](https://docs.amovlab.com/f230-v6c-wiki/#/src/规格参数/规格参数) · [原厂准备工作](https://docs.amovlab.com/f230-v6c-wiki/#/src/使用说明/准备工作)
+- **接线与提示音**　核对实际电调信号线与 FMU/AUX 1–4 的对应关系，结合电调型号和提示音节奏判断鸣响原因。USB 直连开发机与 TELEM2 并行调试尚未验收。
+- **实机接管**　待供电规格核实、卸桨且获得当轮授权后，分轮验证 `WAIT_OFFBOARD` 和 `LINK_TEST` 中 SWB 接管、SWD Kill、切换超时及实际上锁反馈。修复后的完整飞控闭环和带桨飞行尚未验证。
+- **NOKOV**　刚体名为 `uav_jetson`。`extrinsic.calibrated` 和 `world_alignment.verified` 均为 false，完成物理标定与方向验证前，桥接器会阻止动捕 EV 注入飞控。

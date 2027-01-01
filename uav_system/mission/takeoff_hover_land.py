@@ -4,18 +4,19 @@ import math
 
 class TakeoffHoverLand:
     def __init__(self, config):
-        for key in ("height", "climb_rate", "height_tolerance", "hover_seconds", "flight_timeout"):
-            val = float(config[key])
-            if val <= 0.0:
-                raise ValueError(f"{key} must be positive")
-        self.height = float(config["height"])
-        self.climb_rate = float(config["climb_rate"])
-        self.height_tol = float(config["height_tolerance"])
-        self.hover_seconds = float(config["hover_seconds"])
-        self.flight_timeout = float(config["flight_timeout"])
-        self.max_xy_deviation = float(config.get("max_xy_deviation", 1.5))
-        if self.max_xy_deviation <= 0.0:
-            raise ValueError("max_xy_deviation must be positive")
+        def positive(key, default=None):
+            value = float(config[key] if default is None else config.get(key, default))
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{key} must be finite and positive")
+            return value
+
+        self.height = positive("height")
+        self.climb_rate = positive("climb_rate")
+        self.height_tol = positive("height_tolerance")
+        self.hover_seconds = positive("hover_seconds")
+        self.flight_timeout = positive("flight_timeout")
+        self.max_xy_deviation = positive("max_xy_deviation", 1.5)
+        self.max_z_deviation = positive("max_z_deviation", 0.3)
         self.origin = None
         self.since = 0.0
         self.phase = "TAKEOFF"
@@ -33,15 +34,23 @@ class TakeoffHoverLand:
             raise ValueError(f"horizontal deviation {xy_err:.2f}m exceeded {self.max_xy_deviation:.2f}m")
 
         target_height = z0 + self.height
-        if self.phase == "TAKEOFF":
+        climbing = self.phase == "TAKEOFF"
+        target_z = target_height
+        if climbing:
             target_z = min(target_height, z0 + self.climb_rate * max(0.0, now - self.since))
+
+        # Allow takeoff lag while the motors spool up. In hover, guard both sides of the target.
+        lower = (z0 if climbing else target_height) - self.max_z_deviation
+        upper = target_z + self.max_z_deviation
+        if not lower <= local[2] <= upper:
+            raise ValueError(f"height {local[2]-z0:.2f}m outside [{lower-z0:.2f}, {upper-z0:.2f}]m")
+
+        if climbing:
             if abs(local[2] - target_height) < self.height_tol and target_z >= target_height:
                 self.phase = "HOVER"
                 self.since = now
             elif (now - self.since) > self.flight_timeout:
                 raise ValueError("takeoff timeout")
-        else:
-            target_z = target_height
         done = self.phase == "HOVER" and (now - self.since) >= self.hover_seconds
         return (x, y, target_z, yaw), self.phase, done
 

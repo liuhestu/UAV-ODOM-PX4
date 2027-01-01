@@ -32,6 +32,7 @@ logs/
 *.pcap
 *.log
 flight_logs/
+flight_data/
 
 # Common local files
 .DS_Store

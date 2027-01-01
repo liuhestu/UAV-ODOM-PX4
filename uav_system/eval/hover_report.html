@@ -1,0 +1,161 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>悬停实验 · 飞行复盘</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#132e45;background:#f3f6f9;font:15px/1.5 system-ui,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1210px;margin:auto;padding:25px 26px 42px}header,.bar,.legend,nav,.row{display:flex;align-items:center;gap:18px}header,.bar,.row{justify-content:space-between}header{margin-bottom:16px}h1,h2,p{margin:0}h1{font-size:29px;letter-spacing:.02em}h2{font-size:18px}small,.sub{font-size:13px;color:#536c81}header small{font-weight:600;letter-spacing:.04em}nav{background:#e5ebf1;padding:4px;border-radius:9px;gap:3px}
+button{font:inherit;cursor:pointer;background:none;color:#435f74;border:0;border-radius:6px;padding:8px 15px;font-weight:600}button.on{background:#153955;color:white}button:hover{box-shadow:0 0 0 1px #7b9cb3}button:focus-visible{outline:2px solid #3a70bb}
+section{background:white;border:1px solid #dce5eb;border-radius:14px;margin-bottom:16px;padding:20px 24px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:0;margin-bottom:15px;padding:15px 24px}
+.stat{padding-left:24px;border-left:1px solid #dee7ed}.stat:first-child{padding-left:0;border:0}
+.stat strong{display:block;font-size:27px;line-height:1.35;letter-spacing:.01em;margin-top:2px}.stat span{font-size:15px;color:#52697c;font-weight:500}
+.plot{padding-top:16px;padding-bottom:12px}.legend{gap:16px;flex-wrap:wrap}.legend button{padding:2px;font-size:14px;font-weight:500;color:#29465e}
+.legend i{width:24px;display:inline-block;vertical-align:middle;border-top:3px solid;margin-right:6px}.off{opacity:.4;text-decoration:line-through}
+.bar{min-height:38px}.bar b{font-size:17px}
+#canvas{position:relative}svg{display:block;width:100%;height:auto;overflow:visible;touch-action:pan-y}svg text{fill:#4b6479;font-size:13px}svg .label{font-weight:600;fill:#1d3e56;font-size:15px}svg .stage{fill:#396379;font-weight:500}
+.note{border-top:1px solid #e1e8ed;padding-top:12px;margin-top:5px;color:#334f66;font-size:14px}#tip{position:absolute;pointer-events:none;background:#132e45ee;padding:10px 13px;color:white;border-radius:7px;font-size:13px;white-space:nowrap;box-shadow:0 4px 10px #102c431c}
+table{width:100%;font-size:14px;border-collapse:collapse;margin:13px 0 10px;white-space:nowrap}td,th{text-align:right;padding:10px 12px;border-bottom:1px solid #e4ebf0}th{background:#f3f7fa;color:#4b6275;font-weight:500}td:first-child,th:first-child{text-align:left}td:first-child{font-weight:600}
+.scroll{overflow-x:auto}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.grid p,details p{margin-top:9px;font-size:14px;color:#415a70;line-height:1.85}summary{font-weight:600;cursor:pointer}footer{font-size:12px;color:#526c82;word-break:break-word}
+.shot nav,.shot .extras{display:none}.shot main{max-width:none;padding:20px 30px 0}.shot header{margin-bottom:12px}.shot .stats{margin-bottom:12px}.shot .plot{margin:0}.shot .legend button{font-size:15px}
+@media(max-width:850px){main{padding:15px 10px}.grid{grid-template-columns:1fr;gap:0}header,.bar{align-items:flex-start;flex-direction:column;gap:8px}nav{width:100%;justify-content:space-between}nav button{font-size:14px;padding:6px 9px;flex:1}.stats{grid-template-columns:repeat(2,1fr);row-gap:12px}.stat:nth-child(3){border:0;padding-left:0}.stat strong{font-size:21px}.stat{padding-left:12px}section{padding:15px}.legend{gap:6px}.legend button{font-size:12px}.legend i{width:14px}.row{flex-wrap:wrap;gap:5px}h1{font-size:24px}}
+.plot{padding-left:12px;padding-right:16px}
+.bar,.note{margin-left:10px}.note{min-height:35px}
+#hint{display:block;margin:5px 10px}
+#tip{z-index:1}
+#foot{padding:0 2px}
+#summary{padding-top:16px}
+#canvas{outline-offset:3px}
+@media(max-width:700px){#hint{display:none}.plot{padding-left:4px;padding-right:7px}.stat small{font-size:12px}.stat strong{font-size:20px}.legend{gap:6px}.note{font-size:13px}#tip{font-size:12px}}
+</style></head><body>
+<main>
+<header><div><h1 id="name"></h1><small id="detail"></small></div><nav id="mode"></nav></header>
+
+<section class="stats" id="stats"></section>
+<section class="plot"><div class="bar"><b id="title"></b><div class="legend" id="legend"></div></div>
+<div id="canvas" tabindex="0" aria-label="用方向键查看曲线取值"><svg id="graph" role="img"></svg><div id="tip" hidden></div></div>
+<p class="note" id="note"></p><small id="hint">点击图例显隐曲线，移动指针查看读数</small></section>
+<section id="summary"><div class="row"><h2 id="tabletitle"></h2><small id="frames"></small></div>
+<div class="scroll"><table id="table"></table></div><p class="sub" id="tablenote"></p></section>
+<section><details><summary>数据来源与计算方法</summary><div id="method"></div>
+<p>使用本轮安装外参将传感器位姿转换到机体参考点。各轨迹减去进入 TAKEOFF 前 1 秒的位置均值，按这段时间的平均偏航对齐至动捕坐标系。保留尺度，不平移时间轴，按动捕采样时间线性插值。</p>
+<p>从 HOVER 进入时刻统计到 WAIT_LAND 前。水平距离以起飞点为原点，跟踪误差以悬停目标点中位数为基准。定位误差按同一时刻的估计位置减动捕位置。RMSE 为均方根误差，三维 P95 为三维距离误差的第 95 百分位。外参和时钟同步误差可能影响结果。</p>
+<p>PX4 已融合主定位源，OpenVINS 在 NOKOV 闭环时仅参与旁路记录。每种配置只有一次悬停实验，数据仅描述本次表现。</p>
+</details></section><footer id="foot"></footer>
+</main>
+<script>
+const f=/*FLIGHT*/;
+const $=id=>document.getElementById(id),g=$('graph'),tip=$('tip');
+const green='#007e69',blue='#235bb2',purple='#8544b2',orange='#bf550e';
+const fmt=(v,n=2)=>Number(v).toFixed(n), signed=v=>(v>0?'+':'')+fmt(v);
+let mode=0,hidden=new Set(),cursor=0;
+const maxT=Math.ceil(f.end);
+const axis1=['相对高度 / cm','距起飞点的水平距离 / cm'];
+const axis2=['高度误差 / cm','水平位置误差 / cm'];
+function series(name,color,points,dash=false){return {name,color,points,dash}}
+function track(f,k,name,color){
+ return series(name,color,f.data.map(a=>[a[0],a[k+2],Math.hypot(a[k],a[k+1])]))
+}
+function errors(f,k,name,color){
+ return series(name,color,f.data.map(a=>[a[0],a[k+2]-a[3],Math.hypot(a[k]-a[1],a[k+1]-a[2])]))
+}
+function flightChart(f){
+ const s=f.stats;
+ if(mode===1)return {label:'相对 NOKOV 的定位误差',axis:axis2,lines:[errors(f,4,'PX4',blue),errors(f,7,'OpenVINS',purple)],
+ stats:[['PX4 三维 RMSE',fmt(s[13])],['OpenVINS 三维 RMSE',fmt(s[16])],['PX4 高度偏差',signed(s[11])],['OpenVINS 高度偏差',signed(s[14])]],
+ note:'高度偏差为估计值减动捕值，正值表示估计偏高。下图为估计位置和动捕位置在水平面上的距离。'};
+ if(mode===2){
+ const volt=f.bat.map(a=>a[1]),pct=f.bat.map(a=>a[2]);
+ return {label:'飞控电池遥测',axis:['电压 / V','剩余电量估计 / %'],lines:[
+ series('电压',blue,f.bat.map(a=>[a[0],a[1],null])),
+ series('剩余电量',orange,f.bat.map(a=>[a[0],null,a[2]]))],
+ stats:[['首个采样电压',fmt(volt[0]),'V'],['最低采样电压',fmt(Math.min(...volt)),'V'],['最低电量读数',fmt(Math.min(...pct),0),'%'],['最后电量读数',fmt(pct.at(-1),0),'%']],
+ note:'圆点为飞控采样值，连线仅示趋势。电池剩余电量为估计值。'};
+ }
+ return {label:'起飞到上锁',axis:axis1,
+ lines:[track(f,1,'NOKOV',green),track(f,4,'PX4',blue),track(f,7,'OpenVINS',purple),series('高度目标',orange,f.sp.map(a=>[...a,null]),true)],
+ stats:[['悬停时长',fmt(s[0]),'s'],['动捕平均高度',fmt(s[1])],['平均水平距离',fmt(s[6])],['落地后水平距离',fmt(s[10])]],
+ note:'实测悬停高度偏差 '+signed(s[4])+' cm，最后 5 秒动捕平均高度为 '+fmt(s[8])+' cm，高度标准差为 '+fmt(s[9])+' cm。'};
+}
+function buttons(id,labels,current,change){
+ const el=$(id);el.replaceChildren();
+ labels.forEach((s,i)=>{const b=document.createElement('button');b.textContent=s;b.className=i===current?'on':'';b.setAttribute('aria-pressed',i===current);b.onclick=()=>{hidden.clear();change(i);draw()};el.append(b)})
+}
+function table(f){
+ $('tabletitle').textContent='悬停段位置误差';
+ $('frames').textContent='动捕参考 '+f.frames+' 帧';
+ const head=['计算方式','X RMSE','Y RMSE','Z RMSE','水平 RMSE','三维 RMSE','三维 P95','高度偏差'];
+ const rows= f.metrics.map((m,i)=>[['动捕 − 目标点','PX4 − 动捕','OpenVINS − 动捕'][i],...[3,4,5,6,7,8].map(j=>fmt(m[j])),signed(m[2])]);
+ $('table').innerHTML='<thead><tr><th>'+head.join('</th><th>')+'</th></tr></thead><tbody>'+rows.map(r=>'<tr><td>'+r.join('</td><td>')+'</td></tr>').join('')+'</tbody>';
+ $('tablenote').textContent='单位为厘米。第一行衡量飞行跟踪，后两行衡量位置估计与动捕之间的差异。';
+}
+function bounds(lines,k){
+ const vals=lines.flatMap(l=>l.points.map(p=>p[k]).filter(v=>v!==null));
+ const lo=Math.min(...vals),hi=Math.max(...vals),span=hi-lo||1;
+ const raw=span/5,unit=10**Math.floor(Math.log10(raw)),step=unit*[1,1.5,2,2.5,3,4,5,6,8,10].find(v=>v>=raw/unit);
+ const a=lo>=0&&lo<span*.18?0:lo-span*.08,b=hi+span*.08;
+ const ticks=[];
+ for(let j=Math.ceil(a/step);j<=Math.floor(b/step);j++)ticks.push(+((j*step).toFixed(4)));
+ return [a,b,ticks]
+}
+function draw(){
+ const mobile=$('canvas').clientWidth<600;
+ $('name').textContent=f.name+' 悬停复盘';
+ document.title=f.name+' 悬停复盘 · '+f.session;
+ $('detail').textContent=f.session+'　·　目标 '+fmt(f.height,0)+' cm　·　爬升 '+f.speed+' m/s';
+ buttons('mode',['飞行轨迹','定位误差',...(f.bat.length?['电池记录']:[])],mode,i=>mode=i);
+ const c=flightChart(f),bat=mode===2;
+ table(f);
+ $('title').textContent=c.label;$('note').textContent=c.note;
+ $('stats').innerHTML=c.stats.map(([s,v,u])=>'<div class="stat"><small>'+s+'</small><strong>'+v+' <span>'+(u||'cm')+'</span></strong></div>').join('');
+ $('legend').innerHTML=c.lines.map((l,i)=>'<button aria-pressed="'+(!hidden.has(i))+'" class="'+(hidden.has(i)?'off':'')+'"><i style="border-color:'+l.color+';border-top-style:'+(l.dash?'dashed':'solid')+'"></i>'+l.name+'</button>').join('');
+ document.querySelectorAll('#legend button').forEach((el,i)=>el.onclick=()=>{hidden.has(i)?hidden.delete(i):hidden.add(i);draw()});
+ $('foot').textContent=f.session+'/flight/';
+ $('method').replaceChildren();
+ {const q=f,p=document.createElement('p');p.textContent=q.name+' 闭环的悬停时间区间为 ['+fmt(q.h,3)+', '+fmt(q.l,3)+') 秒。记录的相对目标高度为 '+fmt(q.goal[2])+' cm，落地 '+fmt(q.land)+' 秒，上锁 '+fmt(q.lock)+' 秒。';$('method').append(p)}
+ const W=Math.max(306,$('canvas').clientWidth),H=mobile?514:472,T=36,ph=(H-T-74)/2,dy=ph+25;
+ const x0=55,x1=W-17,xmin=bat?Math.min(0,f.bat[0][0]):0,xmax=maxT;
+ const X=t=>x0+(x1-x0)*(t-xmin)/(xmax-xmin);
+ const line=(x,y,a,b,col,dash='')=>'<line x1="'+x+'" x2="'+a+'" y1="'+y+'" y2="'+b+'" stroke="'+col+'" stroke-dasharray="'+dash+'"/>';
+ const label=(x,y,v,cls='',al='middle')=>'<text x="'+x+'" y="'+y+'" class="'+cls+'" text-anchor="'+al+'">'+v+'</text>';
+ g.setAttribute('viewBox','0 0 '+W+' '+H);g.setAttribute('aria-label',c.label);
+ let out='';
+ for(const [a,b,v] of [[0,f.h,'起飞'],[f.h,f.l,'悬停 '+fmt(f.stats[0])+' s'],[f.l,f.land,mobile?'降落':'自动降落'],[f.land,xmax,mobile?'上锁':'落地 / 上锁']])out+=label(X((a+b)/2),19,v,'stage');
+
+ c.axis.forEach((title,k)=>{
+   const top=T+k*dy,[min,max,ticks]=bounds(c.lines,k+1),Y=v=>top+(max-v)*ph/(max-min);
+   out+='<rect x="'+X(f.h)+'" y="'+top+'" width="'+(X(f.l)-X(f.h))+'" height="'+ph+'" fill="#e7f6f1"/>';
+   const space=Math.max(3,...ticks.map(z=>String(z).length));
+   out+='<text transform="translate('+Math.max(12,33-5*space)+' ' +(top+ph/2)+') rotate(-90)" class="label" text-anchor="middle" style="font-size:'+(mobile?13:14)+'px">'+title+'</text>';
+   for(const z of ticks)out+=line(x0,Y(z),x1,Y(z),z===0?'#97adbd':'#dce6ec')+label(x0-6,Y(z)+4,z,'','end');
+   out+=line(x0,top,x0,top+ph,'#b5c9d7')+line(x0,top+ph,x1,top+ph,'#b5c9d7');
+   for(const t of [f.h,f.l,f.land,f.lock])out+=line(X(t),top,X(t),top+ph,'#8caabd','3 4');
+   if(k===1){const step=Math.max(1,Math.ceil(xmax/(mobile?6:14)));for(let t=0;t<=xmax;t+=step)out+=label(X(t),top+ph+20,t);out+=label((x0+x1)/2,H-6,'进入 '+'TAKEOFF'+' 后的时间 / s')}
+   c.lines.forEach((s,i)=>{
+    if(hidden.has(i))return;
+    let path='';
+    for(const p of s.points){if(p[k+1]===null)continue;
+     path+=(path?'L':'M')+X(p[0]).toFixed(2)+' '+Y(p[k+1]).toFixed(2);
+     if(bat)out+='<circle cx="'+X(p[0])+'" cy="'+Y(p[k+1])+'" r="3.5" fill="'+s.color+'"/>'}
+    out+='<path d="'+path+'" stroke="'+s.color+'" stroke-width="2.35" stroke-linejoin="round" fill="none" stroke-dasharray="'+(s.dash?'7 5':'')+'"/>';
+   });
+ });
+ g.innerHTML=out+'<g id="cursor"></g>';tip.hidden=true;
+ function show(t){
+  cursor=t;const x=X(t);
+  let text='<b>'+fmt(t)+' s</b>　'+(bat?'邻近采样':mode===0?'高度 / 水平距离 (cm)':'高度差 / 水平误差 (cm)');
+  c.lines.forEach((s,i)=>{
+   const p=s.points;
+   if(hidden.has(i)||!p.length||t>p.at(-1)[0]+.02)return;
+   let l=0,r=p.length-1;while(l<r){let m=(l+r)>>1;if(p[m][0]>=t)r=m;else l=m+1}
+   if(l>0&&t-p[l-1][0]<p[l][0]-t)l--;
+   text+='<br>'+s.name+'　'+p[l].slice(1).filter(v=>v!==null).map(v=>fmt(v)).join(' / ')+(bat?(i?' %':' V')+'　@ '+fmt(p[l][0],1)+' s':'')
+  });
+  $('cursor').innerHTML=line(x,T,x,T+ph+dy,'#14334d','3 3');
+  tip.innerHTML=text;tip.hidden=false;tip.style.left=Math.max(0,Math.min(W-tip.offsetWidth,x>W/2?x-tip.offsetWidth-10:x+10))+'px';tip.style.top=(T+6)+'px'
+ }
+ function hide(){tip.hidden=true;$('cursor').innerHTML=''}
+ g.onpointermove=g.onpointerdown=e=>{let x=e.clientX-g.getBoundingClientRect().left;if(x<x0||x>x1){hide();return}show(xmin+(x-x0)/(x1-x0)*(xmax-xmin))};
+ g.onpointerleave=hide;
+ $('canvas').onkeydown=e=>{if(e.key==='Escape')hide();if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();show(Math.min(xmax,Math.max(xmin,cursor+(e.key==='ArrowRight' ? 0.1 : -0.1))))}};
+}
+draw();window.onresize=draw;
+</script></body></html>

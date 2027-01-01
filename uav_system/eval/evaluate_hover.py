@@ -2,26 +2,21 @@
 """Offline evaluation of independent takeoff_hover_land recordings.
 
 python3 uav_system/eval/evaluate_hover.py flight_data/<session>/flight [more paths ...]
-Requires NumPy, SciPy, PyYAML, Matplotlib and a Chinese font. No ROS or hardware access.
+Needs NumPy, SciPy, PyYAML, Node.js, PyGObject (Rsvg 2.0), Pycairo and a Chinese font.
+No ROS, desktop or browser required. Keep the JS and HTML templates beside this file.
 """
 import argparse
+import base64
 import csv
 import json
-import math
+import subprocess
 from pathlib import Path
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.ticker import MaxNLocator
 import numpy as np
 from scipy.spatial.transform import Rotation
 import yaml
 
 NAMES = {"nokov": "NOKOV", "openvins": "OpenVINS"}
-GREEN, BLUE, PURPLE, ORANGE = "#007e69", "#235bb2", "#8544b2", "#bf550e"
-INK, GRAY = "#14334d", "#47637b"
 MAX_GAP = 0.15  # Analysis only: refuse to interpolate across long dropouts.
 
 
@@ -195,123 +190,46 @@ METHOD = """以 NOKOV 机体位姿为参考，使用本轮 config.yaml 的外参
 PX4 融合了主定位源。误差也可能包含外参、同步和传输延时的影响。"""
 
 
-def panels(title, subtitle, xmax):
-    fig, axes = plt.subplots(2, 1, figsize=(12, 7.1), sharex=True)
-    fig.subplots_adjust(left=.073, right=.978, bottom=.113, top=.788, hspace=.19)
-    fig.text(.047, .927, title, fontsize=21, weight="bold", color=INK)
-    fig.text(.048, .876, subtitle, fontsize=11, color=GRAY)
-    for ax in axes:
-        ax.set_xlim(0, xmax)
-        ax.set_axisbelow(True)
-        ax.grid(axis="y", color="#dae3e9", linewidth=.8)
-        ax.spines[["top", "right"]].set_visible(False)
-        for side in ("left", "bottom"):
-            ax.spines[side].set_color("#b4c7d1")
-        ax.tick_params(colors=GRAY, length=3, labelsize=10.5, pad=4)
-        ax.yaxis.set_label_position("left")
-        ax.yaxis.tick_left()
-        ax.yaxis.set_major_locator(MaxNLocator(nbins=6, min_n_ticks=4))
-        ax.yaxis.labelpad = 3
-    fig.align_ylabels(axes)
-    axes[1].xaxis.set_major_locator(MaxNLocator(nbins=10, integer=True))
-    return fig, axes
+def export_pages(folder, pages):
+    """Convert web SVGs directly to PNG and a vector PDF without a display."""
+    import cairo
+    import gi
+    gi.require_version("Rsvg", "2.0")
+    from gi.repository import Rsvg
 
-
-def legend(fig, ax):
-    fig.legend(*ax.get_legend_handles_labels(), loc="upper right", bbox_to_anchor=(.977, .982),
-               ncol=4, frameon=False, fontsize=10.7, handlelength=2.6, columnspacing=1.4, labelcolor=INK)
-
-
-def stages(axs, f):
-    for ax in axs:
-        ax.axvspan(f.h, f.l, color="#e4f5f0", zorder=-2)
-        for x in (f.h, f.l, f.land, f.lock):
-            ax.axvline(x, color="#88a5b7", linestyle=(0, (2, 3)), lw=1)
-    for x, label in ((f.h/2, "起飞"), ((f.h+f.l)/2, f"悬停 {f.dur:.2f} s"),
-                     ((f.l+f.land)/2, "自动降落"), ((f.land+f.lock)/2, "落地 / 上锁")):
-        axs[0].text(x, 1.035, label, transform=axs[0].get_xaxis_transform(),
-                    ha="center", va="bottom", fontsize=10.5, color=GRAY)
-    axs[1].set_xlabel("进入 TAKEOFF 后的时间 / s", labelpad=9)
-
-
-def draw_flight(f, errors=False):
-    top = f.end
-    fig, axs = panels(f.label + (" 闭环 · 定位误差" if errors else " 闭环 · 飞行轨迹"),
-                      f"{f.session}     /     目标高度 {f.height:.0f} cm     /     爬升速度 {f.speed:g} m/s", math.ceil(top))
-    stages(axs, f)
-    a, b = axs
-    if errors:
-        a.set_ylabel("高度误差 / cm")
-        b.set_ylabel("水平位置误差 / cm")
-        for key, color in (("PX4", BLUE), ("OpenVINS", PURPLE)):
-            e = f.err[key]
-            a.plot(f.t, e[:, 2], color=color, label=key + " − NOKOV")
-            b.plot(f.t, length(e[:, :2]), color=color)
-        a.axhline(0, color=GRAY, lw=.9)
-        all_e = f.err.values()
-        a.set_ylim(min(0, min(e[:, 2].min() for e in all_e))-2, max(0, max(e[:, 2].max() for e in all_e))+2)
-        b.set_ylim(0, 1.12*max(length(e[:, :2]).max() for e in all_e)+.2)
-    else:
-        a.set_ylabel("相对高度 / cm")
-        b.set_ylabel("距起飞点的水平距离 / cm")
-        for name, p, color in (("NOKOV", f.n, GREEN), ("PX4", f.p, BLUE), ("OpenVINS", f.v, PURPLE)):
-            a.plot(f.t, p[:, 2], color=color, label=name)
-            b.plot(f.t, length(p[:, :2]), color=color)
-        a.plot(*f.ref.T, color=ORANGE, ls=(0, (5, 3)), label="高度目标")
-        pos = (f.n, f.p, f.v)
-        a.set_ylim(min(0, min(p[:, 2].min() for p in pos))-3,
-                   1.07*max(max(p[:, 2].max() for p in pos), f.height))
-        b.set_ylim(0, 1.1*max(length(p[:, :2]).max() for p in pos)+.2)
-    legend(fig, a)
-    return fig
-
-
-def table(f):
-    fig = plt.figure(figsize=(12, 7.1))
-    fig.text(.055, .92, f"{f.label} 闭环 · 悬停跟踪与定位精度", fontsize=21, weight="bold", color=INK)
-    fig.text(.055, .867, f"{f.session}    /    悬停 {f.dur:.2f} s    /    悬停设定点相对高度 {f.goal[2]:.2f} cm",
-             fontsize=11, color=GRAY)
-    for i, (title, indices) in enumerate([("悬停跟踪", range(11)), ("相对动捕的定位误差", range(11,17))]):
-        x = .055+.457*i
-        w = .431
-        fig.text(x, .805, title, fontsize=14, weight="bold", color=INK)
-        a = fig.add_axes([x, .765-.048*len(indices), w, .048*len(indices)+.012])
-        a.set_axis_off()
-        data = [[LABELS[k], f"{f.summary[k]:.2f}"] for k in indices]
-        tab = a.table(cellText=data, colLabels=["指标", "本轮结果"],
-                      colWidths=[.66, .34], cellLoc="right", bbox=[0,0,1,1])
-        tab.auto_set_font_size(False)
-        for (r,c),cell in tab.get_celld().items():
-            cell.set_facecolor(INK if not r else ("#eef4f7" if r%2 else "#fafcfd"))
-            cell.set_edgecolor("white")
-            cell.PAD = .05
-            cell.set_text_props(ha="right" if c else "left", fontsize=10.4, color="white" if not r else INK)
-    fig.text(.512, .40, "统计口径", fontsize=13, color=INK, weight="bold")
-    fig.text(.512, .359, "高度偏差为估计值减动捕值，正值表示高估。\n水平误差为同一时刻两条轨迹之间的平面距离。\nRMSE 为均方根误差，所有距离单位均为厘米。",
-             va="top", linespacing=1.65, fontsize=10.6, color=GRAY)
-    fig.text(.055,.172,"坐标与时间对齐",fontsize=13,weight="bold",color=INK)
-    fig.text(.055,.13,"按每轮配置换算机体位姿，使用起飞前 1 秒的位置与偏航对齐。保留原始尺度和时间戳，以动捕采样时刻为准线性插值。\n"
-             "按 HOVER 进入至 WAIT_LAND 前统计。跟踪偏差使用记录的悬停目标点。本轮数据仅反映短时悬停表现。", va="top",linespacing=1.7,fontsize=10.7,color=GRAY)
-    return fig
-
-
-def save(fig, folder, stem, pdf):
-    pdf.savefig(fig)
-    for ext in ("png", "svg"):
-        fig.savefig(folder / f"{stem}.{ext}", dpi=190)
-    plt.close(fig)
+    with cairo.PDFSurface(str(folder/"flight.pdf"), 864, 511.2) as pdf:
+        for stem, svg in pages.items():
+            (folder/f"{stem}.svg").write_text(svg, encoding="utf-8")
+            handle = Rsvg.Handle.new_from_data(svg.encode())
+            for surface, width, height in ((pdf, 864, 511.2),
+                                           (cairo.ImageSurface(cairo.FORMAT_RGB24, 2280, 1349), 2280, 1349)):
+                viewport = Rsvg.Rectangle()
+                viewport.width, viewport.height = width, height
+                handle.render_document(cairo.Context(surface), viewport)
+                if surface is pdf:
+                    pdf.show_page()
+                else:
+                    surface.write_to_png(str(folder/f"{stem}.png"))
 
 
 def web_report(f):
     data = np.c_[f.t, f.n, f.p, f.v].round(6).tolist()
-    report = dict(name=f.label, session=f.session, h=f.h, l=f.l, lock=f.lock, land=f.land,
+    report = dict(labels=LABELS, name=f.label, session=f.session, h=f.h, l=f.l, lock=f.lock, land=f.land,
                   end=f.end, speed=f.speed, goal=f.goal.tolist(), height=f.height,
                   stats=np.round(f.summary, 5).tolist(), frames=int(f.hover.sum()), data=data,
                   sp=f.ref.round(5).tolist(), bat=f.bat.round(4).tolist(),
                   metrics=[metrics(e[f.hover]).round(4).tolist() for e in (f.track, *f.err.values())])
+    chart_js = Path(__file__).with_name("hover_charts.js")
     template = Path(__file__).with_name("hover_report.html").read_text(encoding="utf-8")
     payload = json.dumps(report, separators=(",", ":"), allow_nan=False)
-    page = template.replace("/*FLIGHT*/", payload.replace("<", r"\u003c"))
+    result = subprocess.run(["node", str(chart_js)], input=payload, text=True,
+                            encoding="utf-8", stdout=subprocess.PIPE, check=True)
+    export_pages(f.out, json.loads(result.stdout))
+
+    # Keep downloads working when report.html is copied away from the eval folder.
+    pdf = base64.b64encode((f.out/"flight.pdf").read_bytes()).decode("ascii")
+    page = template.replace("/*CHARTS*/", chart_js.read_text(encoding="utf-8"))
+    page = page.replace("__PDF__", pdf).replace("/*FLIGHT*/", payload.replace("<", r"\u003c"))
     (f.out/"report.html").write_text(page, encoding="utf-8")
 
 
@@ -319,10 +237,6 @@ def evaluate(folder):
     f = Flight(folder/"flight" if (folder/"flight").is_dir() else folder)
     f.save_tables()
     web_report(f)
-    with PdfPages(f.out/"flight.pdf") as pdf:
-        save(draw_flight(f), f.out, "trajectory", pdf)
-        save(draw_flight(f, errors=True), f.out, "errors", pdf)
-        save(table(f), f.out, "statistics", pdf)
     print(f.label, f.out)
 
 
@@ -330,14 +244,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folders", type=Path, nargs="+", help="flight/ or its parent directory")
     args = parser.parse_args()
-    plt.rcParams.update({"font.family":"sans-serif", "font.sans-serif":["Noto Sans CJK SC","Noto Sans CJK JP","SimHei","DejaVu Sans"],
-                         "axes.labelcolor":INK, "axes.labelsize":12, "lines.linewidth":2.1,
-                         "axes.unicode_minus":False, "pdf.fonttype":3, "svg.fonttype":"path"})
     failures = []
     for folder in args.folders:
         try:
             evaluate(folder)
-        except (OSError, KeyError, ValueError, StopIteration, yaml.YAMLError) as exc:
+        except (OSError, KeyError, ValueError, StopIteration, yaml.YAMLError, subprocess.CalledProcessError) as exc:
             failures.append(f"{folder}: {exc or 'incomplete flight'}")
     if failures:
         parser.error("\n".join(failures))

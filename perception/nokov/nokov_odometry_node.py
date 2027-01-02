@@ -238,6 +238,8 @@ class NokovOdometryNode(Node):
         self._last_raw_sample = None
         self._frozen_count = 0
         self._frozen_warned = False
+        self._waiting_warns = 0
+        self._stale_warned = False
 
         self.client = nokovsdk.PySDKClient()
         version = self.client.PyNokovVersion()
@@ -259,17 +261,30 @@ class NokovOdometryNode(Node):
 
     def _connect_with_retry(self):
         retry = max(0.2, self.connect_retry_seconds)
+        max_warns = 3
+        attempts = 0
         while rclpy.ok():
+            attempts += 1
             result = self.client.Initialize(self.server_ip.encode("utf-8"))
             if result == 0:
                 try:
                     return self._resolve_rigid_body()
                 except RuntimeError as exc:
-                    self.get_logger().warn(f"NOKOV rigid body lookup pending ({exc}); retrying in {retry:.1f}s")
+                    if attempts < max_warns:
+                        self.get_logger().warn(f"NOKOV rigid body lookup pending ({exc}); retrying in {retry:.1f}s")
+                    elif attempts == max_warns:
+                        self.get_logger().warn(
+                            f"NOKOV rigid body lookup still pending after {attempts} attempts ({exc}); retrying silently"
+                        )
             else:
-                self.get_logger().warn(
-                    f"NOKOV server {self.server_ip} connect failed (rc={result}); retrying in {retry:.1f}s"
-                )
+                if attempts < max_warns:
+                    self.get_logger().warn(
+                        f"NOKOV server {self.server_ip} connect failed (rc={result}); retrying in {retry:.1f}s"
+                    )
+                elif attempts == max_warns:
+                    self.get_logger().warn(
+                        f"NOKOV server {self.server_ip} unreachable after {attempts} attempts (rc={result}); retrying silently"
+                    )
             time.sleep(retry)
         raise RuntimeError("Interrupted while connecting to NOKOV server")
 
@@ -408,10 +423,21 @@ class NokovOdometryNode(Node):
                 self.rate_window_start = now
                 self.rate_window_count = 0
         if last_rx is None:
-            self.get_logger().warn("Waiting for first valid NOKOV rigid body frame")
+            self._waiting_warns += 1
+            if self._waiting_warns < 3:
+                self.get_logger().warn("Waiting for first valid NOKOV rigid body frame")
+            elif self._waiting_warns == 3:
+                self.get_logger().warn("No valid NOKOV rigid body frame after 3s; waiting silently")
         elif now - last_rx > self.stale_timeout:
-            self.get_logger().warn(f"NOKOV frame stale for {now - last_rx:.2f}s")
-        if elapsed >= 5.0:
+            if not self._stale_warned:
+                self._stale_warned = True
+                self.get_logger().warn(f"NOKOV frame stale for {now - last_rx:.2f}s; waiting silently")
+        else:
+            if self._stale_warned or self._waiting_warns >= 3:
+                self.get_logger().info("NOKOV valid rigid body frames active")
+            self._waiting_warns = 0
+            self._stale_warned = False
+        if elapsed >= 5.0 and count > 0:
             rate = count / elapsed
             if self.expected_rate > 0.0 and rate < 0.8 * self.expected_rate:
                 self.get_logger().warn(f"NOKOV publish rate {rate:.1f}Hz < expected {self.expected_rate:.1f}Hz")

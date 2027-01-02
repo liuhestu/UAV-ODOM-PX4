@@ -166,7 +166,7 @@ ros2 launch uav_system record_flight.launch.py tag:=room camera:=color mode:=dat
 > `mode:=flight(默认)/dataset/all`： 录制内容<br>
 > &emsp; `flight`: 使用TXT纯文本tum格式，按各话题原始发布频率记录轻量动捕/VIO/PX4 状态 <br>
 > &emsp; `dataset`: 录制rosbag2，存储双目图像、相机 IMU、标定信息及动捕真值。 <br>
-> `camera:=<all|infra_imu|infra|color_imu|color>` <br>
+> `camera:=<all|infra_imu|infra|color_imu|color>` <br> dataset模式下相机录制的内容。
 > &emsp; `all`：彩色 + 灰度双目 + IMU（全量数据）<br>
 > &emsp; `infra_imu`：灰度双目 + IMU（常用双目VIO）(默认) <br>
 > &emsp; `infra`：仅灰度双目 <br>

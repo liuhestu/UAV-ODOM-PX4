@@ -96,7 +96,8 @@ def _build_camera_node(color_fps, use_infra, use_color, use_imu):
     cam_params["rgb_camera.color_profile"] = f"848x480x{fps}"
 
     rsusb_lib = os.environ.get("RSUSB_LIB_DIR", "/home/jetson/px4_openvins_exp/rsusb_install/lib")
-    additional_env = {}
+    # Silence benign RSUSB libusb EAGAIN warnings while keeping real camera errors visible.
+    additional_env = {"LRS_LOG_LEVEL": os.environ.get("LRS_LOG_LEVEL", "ERROR")}
     if os.path.isdir(rsusb_lib):
         parts = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(":") if p and p != rsusb_lib]
         additional_env["LD_LIBRARY_PATH"] = ":".join([rsusb_lib] + parts)

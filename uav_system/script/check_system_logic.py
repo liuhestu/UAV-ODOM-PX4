@@ -19,7 +19,7 @@ from uav_system.mission_executor import (
     MissionExecutorNode, MissionRunner, ON_GROUND, load_mission_from_yaml, rc_arm_switch, rc_switches,
 )
 from uav_system.odom_bridge import OdomGate
-from uav_system.safety import InputClock, claim, claim_serial
+from uav_system.common import InputClock, claim, claim_serial
 
 
 def _sample_adapter_cfg():
@@ -365,8 +365,8 @@ class MissionExecutorTests(unittest.TestCase):
         import threading
         from uav_system.mission_executor import StepAction
 
-        def run_terminal(detail, phase="ABORTED"):
-            logger = Mock()
+        def run_terminal(detail, phase="ABORTED", logger=None):
+            logger = logger or Mock()
             node = SimpleNamespace(
                 _lock=threading.RLock(),
                 _fcu_state=SimpleNamespace(connected=True, armed=True, mode="AUTO.LAND", system_status=4),
@@ -386,7 +386,7 @@ class MissionExecutorTests(unittest.TestCase):
                 _last_log_state=None,
                 finished=False,
                 exit_code=None,
-                runner=SimpleNamespace(state="WAIT_TAKEOVER", tick=lambda *a: StepAction(state=phase, detail=detail)),
+                runner=SimpleNamespace(state="LANDING"),
                 state_pub=Mock(),
                 record_pub=Mock(),
                 record_info={},
@@ -394,6 +394,9 @@ class MissionExecutorTests(unittest.TestCase):
                 get_logger=lambda: logger,
             )
             with patch("uav_system.mission_executor.String", lambda **kw: SimpleNamespace(**kw), create=True):
+                node.runner.tick = lambda *args: StepAction(state="LANDING")
+                MissionExecutorNode.tick(node)
+                node.runner.tick = lambda *args: StepAction(state=phase, detail=detail)
                 MissionExecutorNode.tick(node)
             return node, logger
 
@@ -412,6 +415,42 @@ class MissionExecutorTests(unittest.TestCase):
         self.assertEqual(timeout_node.exit_code, 1)
         timeout_log.error.assert_called_once()
         timeout_log.warn.assert_not_called()
+
+        # Humble caches logging severity by call site. Mocks alone do not catch a change.
+        try:
+            from rclpy.logging import get_logger
+        except ImportError:
+            return
+        import json
+        for phase, detail in (("ABORTED", "horizontal tracking error 0.30 m"),
+                              ("ABORTED", "RC takeover: FCU left OFFBOARD (AUTO.LAND)"),
+                              ("DONE", "standby reset unconfirmed")):
+            node, _ = run_terminal(detail, phase, get_logger("offline_mission_test"))
+            self.assertTrue(node.finished)
+            self.assertEqual(node.exit_code, 0 if phase == "DONE" else 1)
+            events = [json.loads(c.args[0].data) for c in node.record_pub.publish.call_args_list]
+            self.assertEqual([e["phase"] for e in events], ["LANDING", phase])
+            self.assertEqual(events[-1]["detail"], detail)
+
+
+    def test_service_log_severity_can_change(self):
+        import threading
+        try:
+            from mavros_msgs.srv import CommandBool
+            from rclpy.logging import get_logger
+        except ImportError:
+            self.skipTest("requires ROS 2 logging and MAVROS service types")
+
+        logger = get_logger("offline_service_test")
+        node = SimpleNamespace(_lock=threading.RLock(), runner=SimpleNamespace(),
+                               get_logger=lambda: logger)
+        client = Mock()
+        req = CommandBool.Request(value=True)
+        for ok in (True, False, True):
+            client.call_async.return_value.add_done_callback.side_effect = (
+                lambda done: done(SimpleNamespace(result=lambda: SimpleNamespace(success=ok, result=0))))
+            MissionExecutorNode._request(node, client, req, "mock ARM")
+            self.assertIs(node.runner.arm_result, ok)
 
     def test_fault_landing_stays_aborted_after_disarm(self):
         task, _, _ = load_mission_from_yaml(PKG / "config/mission/takeoff_hover_land.yaml")
@@ -667,6 +706,194 @@ class MissionExecutorTests(unittest.TestCase):
         self.assertEqual(done.state, "DONE")
         self.assertIsNone(done.request_mode)
 
+    def _eight(self):
+        task, cfg, _ = load_mission_from_yaml(PKG / "config/mission/figure_eight.yaml")
+        self.assertIs(cfg["auto_arm"], False)
+        return task, cfg
+
+    def test_eight_matches_hover_until_motion(self):
+        eight, cfg = self._eight()
+        task, _, _ = load_mission_from_yaml(PKG / "config/mission/takeoff_hover_land.yaml")
+        hover = type(task)(dict(cfg, hover_seconds=cfg["hold_seconds"]))
+        pose = (1.13, -0.77, 0.16, -3.05)
+        self.assertEqual(eight.start(0, pose), hover.start(0, pose))
+        for i in range(1, 500):
+            target, phase, _ = eight.step(i/20, pose)
+            self.assertEqual(target, hover.step(i/20, pose)[0])
+            pose = target
+            if phase == "FIGURE_EIGHT":
+                break
+        self.assertEqual(phase, "FIGURE_EIGHT")
+
+    def test_eight_position_only_dispatch(self):
+        try:
+            from geometry_msgs.msg import PoseStamped
+            from builtin_interfaces.msg import Time
+        except ImportError:
+            self.skipTest("requires ROS 2 message types")
+        node = Mock()
+        node.get_clock.return_value.now.return_value.to_msg.return_value = Time(sec=42)
+        runner, start, local = self._eight_in_air(-3.05)
+        for i in range(1, 81):
+            action = runner.tick(start+i/20, True, True, "OFFBOARD", 2, local)
+            MissionExecutorNode._dispatch(node, action)
+            msg = node.setpoint_pub.publish.call_args.args[0]
+            self.assertIsInstance(msg, PoseStamped)
+            self.assertEqual(msg.header.frame_id, "odom")
+            p, q = msg.pose.position, msg.pose.orientation
+            self.assertEqual((p.x, p.y, p.z), action.target[:3])
+            self.assertAlmostEqual(2 * math.atan2(q.z, q.w), local[3])
+            local = action.target
+        self.assertEqual(node.setpoint_pub.publish.call_count, 80)
+        node._request.assert_not_called()
+
+    def test_eight_geometry_and_speed(self):
+        task, cfg = self._eight()
+        t = np.linspace(0, task.duration, 6001)
+        points = np.array([task.offset(sec) for sec in t])
+        np.testing.assert_allclose(points[[0, 3000, -1]], 0, atol=1e-10)
+        np.testing.assert_allclose(np.ptp(points, axis=0), [cfg["depth"], cfg["width"]], atol=1e-5)
+        self.assertGreater(points[1500, 1], 0)
+        self.assertLess(points[4500, 1], 0)
+        self.assertAlmostEqual(np.linalg.norm(points, axis=1).max(), task.max_radius, places=5)
+        self.assertLessEqual(task.max_radius + task.max_track, task.max_xy)
+        velocity = np.diff(points, axis=0) / t[1]
+        self.assertLessEqual(np.linalg.norm(velocity, axis=1).max(), task.peak_speed+1e-8)
+        np.testing.assert_allclose(velocity[[0, -1]], 0, atol=1e-4)
+        for change in (dict(width=4), dict(depth=0), dict(height=math.nan),
+                       dict(duration_seconds=5), dict(hold_seconds=15), dict(center_tolerance=0.8)):
+            with self.assertRaises(ValueError):
+                type(task)(dict(cfg, **change))
+
+    def test_eight_fence_includes_tracking_margin(self):
+        task, cfg = self._eight()
+        # Cover both tip and off-axis maxima, including the previous profile.
+        for width, depth, radius in [(2.4, 1.2, 1.2), (1.6, 0.8, 0.8),
+                                     (1.6, 1.6, 1.0), (2.0, 0.8, 1.0)]:
+            params = dict(cfg, width=width, depth=depth, duration_seconds=44.0,
+                          max_tracking_error=0.3, max_xy_deviation=radius+0.3)
+            path = type(task)(params)
+            self.assertAlmostEqual(path.max_radius, radius)
+            actual = max(math.hypot(*path.offset(t)) for t in np.linspace(0, 44, 4401))
+            self.assertAlmostEqual(actual, radius, places=5)
+            with self.assertRaisesRegex(ValueError, "fence"):
+                type(task)(dict(params, max_xy_deviation=radius+0.299))
+
+    def _eight_in_air(self, yaw=0):
+        task, _ = self._eight()
+        runner = MissionRunner(task)
+        pose = (0.6, -0.3, 0.17, yaw)
+        self._advance_to_active(runner, origin=pose)
+        for i in range(1, 400):
+            now = 4.5 + i/20
+            action = runner.tick(now, True, True, "OFFBOARD", 2, pose)
+            self.assertIsNone(action.request_mode)
+            self.assertIsNone(action.request_arm)
+            pose = action.target
+            if action.state == "FIGURE_EIGHT":
+                return runner, now, pose
+        self.fail("figure eight never started")
+
+    def test_eight_full_cycle_with_lag_and_nonzero_yaw(self):
+        runner, start, center = self._eight_in_air(math.pi/2)
+        local = center
+        steps = math.ceil(runner.task.duration * 20)
+        for i in range(1, steps + 1):
+            target = runner.tick(start+i/20, True, True, "OFFBOARD", 2, local)
+            self.assertIsNone(target.request_mode)
+            self.assertIsNone(target.request_arm)
+            x, y, z, yaw = target.target
+            np.testing.assert_allclose([z, yaw], center[2:])
+            if i == steps//4:
+                self.assertLess(x, center[0]-0.9*runner.task.a)
+            if i == 3*steps//4:
+                self.assertGreater(x, center[0]+0.9*runner.task.a)
+            local = tuple(a + 0.06*(b-a) for a, b in zip(local, target.target))
+        self.assertEqual(target.state, "HOLD_END")
+        np.testing.assert_allclose(target.target, center)
+        for i in range(steps + 1, steps + 1 + math.ceil(runner.task.center_timeout * 20)):
+            action = runner.tick(start+i/20, True, True, "OFFBOARD", 2, center)
+            if action.request_mode:
+                self.assertGreaterEqual(i, steps + runner.task.hold * 20)
+                self.assertEqual(action.request_mode, "AUTO.LAND")
+                break
+        else:
+            self.fail("no landing request")
+
+    def test_eight_takeover_kill_and_faults(self):
+        for changes, phase in ((dict(rc_takeover=True), "WAIT_TAKEOVER"), (dict(kill=True), "ABORTED"),
+                               (dict(estimator_valid=False), "WAIT_LAND"), (dict(landed_state=0), "WAIT_LAND"),
+                               (dict(landed_state=1), "WAIT_LAND")):
+            runner, now, pose = self._eight_in_air()
+            args = dict(connected=True, armed=True, mode="OFFBOARD", local_pose=pose, landed_state=2)
+            act = runner.tick(now+0.05, **dict(args, **changes))
+            self.assertEqual(act.state, phase)
+            self.assertIsNone(act.request_arm)
+            self.assertEqual(act.request_mode, "AUTO.LAND" if phase == "WAIT_LAND" else None)
+            self.assertNotEqual(runner.tick(now+0.1, **args).state, "FIGURE_EIGHT")
+        for kind, dt in (("xy", 0.05), ("track", 0.05), ("z_hi", 0.05), ("z_lo", 0.05), ("clock", 0.6)):
+            runner, now, (x,y,z,yaw) = self._eight_in_air()
+            dx = runner.task.max_xy + 0.1 if kind == "xy" else (runner.task.max_track + 0.02 if kind == "track" else 0.0)
+            dz = runner.task.max_z + 0.02 if kind == "z_hi" else (-(runner.task.max_z + 0.02) if kind == "z_lo" else 0.0)
+            act = runner.tick(now+dt, True, True, "OFFBOARD", 2, (x+dx,y,z+dz,yaw))
+            self.assertEqual(act.request_mode, "AUTO.LAND")
+            self.assertTrue(act.detail)
+
+    def test_eight_cannot_complete_without_tracking(self):
+        runner, start, center = self._eight_in_air()
+        for i in range(1, math.ceil(runner.task.duration * 20)):
+            action = runner.tick(start+i/20, True, True, "OFFBOARD", 2, center)
+            if action.request_mode:
+                break
+        self.assertEqual(action.request_mode, "AUTO.LAND")
+        self.assertIn("tracking error", action.detail)
+
+    def test_eight_center_hold_is_continuous(self):
+        task, _ = self._eight()
+        pose = (0,0,task.height,0)
+        task.start(0, (0,0,0,0))
+        for i in range(1, 89):
+            now = i/10
+            _, phase, done = task.step(now, (0.24 if i==58 else 0, 0, min(task.height, now*task.climb_rate), 0))
+            self.assertNotEqual(phase, "FIGURE_EIGHT")
+            self.assertFalse(done)
+        self.assertEqual(task.step(9, pose)[1], "FIGURE_EIGHT")
+
+    def test_eight_timeouts_and_landing(self):
+        task, _ = self._eight()
+        task.start(0, (0, 0, 0, 0))
+        with self.assertRaisesRegex(ValueError, "takeoff timeout"):
+            for i in range(1, 1 + math.ceil(task.flight_timeout * 20)):
+                task.step(i / 20, (0, 0, 0, 0))
+        runner, start, center = self._eight_in_air()
+        local = center
+        steps = math.ceil(runner.task.duration * 20)
+        for i in range(1, steps + 1):
+            local = runner.tick(start+i/20, True, True, "OFFBOARD", 2, local).target
+        off = (center[0]+0.25, *center[1:])
+        for i in range(steps + 1, steps + 6 + math.ceil(runner.task.center_timeout * 20)):
+            action = runner.tick(start+i/20, True, True, "OFFBOARD", 2, off)
+            if action.request_mode:
+                break
+        self.assertEqual(action.request_mode, "AUTO.LAND")
+        self.assertIn("center hold timeout", action.detail)
+        self.assertEqual(action.target, off)
+
+    def test_eight_recorder(self):
+        from tempfile import TemporaryDirectory
+        from uav_system.recorder.flight_recorder import FlightLog
+
+        with TemporaryDirectory() as folder:
+            log = FlightLog(folder, {"state_source": "nokov"})
+            for sec, phase in [(1,"HOLD_START"), (4,"FIGURE_EIGHT"), (64,"HOLD_END"), (70,"DONE")]:
+                log.event(dict(id=1, stamp_ns=sec*10**9, phase=phase, detail="", connected=True,
+                               armed=phase!="DONE", mode="OFFBOARD", landed=1 if phase=="DONE" else 2,
+                               kill=False, takeover=False, mission_source="figure_eight", mission_config={}))
+                if phase != "DONE":
+                    log.write("nokov", f"{sec} 0 0 0 0 0 0 1")
+            self.assertEqual(log.active_truth, 3)
+            self.assertIn("八字时长    60.00 s", (log.path / "00_飞行成功.txt").read_text())
+
     def test_height_guard_during_climb_and_hover(self):
         origin = (1.0, 2.0, 3.0, 0.0)
         for phase, dz in (("TAKEOFF", 0.5), ("TAKEOFF", -0.4), ("HOVER", 1.36), ("HOVER", 0.2)):
@@ -725,7 +952,7 @@ class MissionExecutorTests(unittest.TestCase):
 class FlightRecorderTests(unittest.TestCase):
     def test_rounds_and_terminal_results(self):
         from tempfile import TemporaryDirectory
-        from uav_system.flight_recorder import FlightLog
+        from uav_system.recorder.flight_recorder import FlightLog
 
         with TemporaryDirectory() as folder:
             log = FlightLog(folder, {"state_source": "openvins"})
@@ -771,7 +998,7 @@ class FlightRecorderTests(unittest.TestCase):
 class DeviceGuardTests(unittest.TestCase):
     def test_serial_selection_and_overrides(self):
         from tempfile import TemporaryDirectory
-        from uav_system.fcu_serial import detect_serial, resolve_fcu_url
+        from uav_system.common import detect_serial, resolve_fcu_url
 
         with TemporaryDirectory() as temp:
             dev = Path(temp)
@@ -793,7 +1020,7 @@ class DeviceGuardTests(unittest.TestCase):
             px4 = ids / "usb-Pixhawk"
             px4.symlink_to(acm)
             self.assertEqual(detect_serial(dev), (str(px4), 57600))
-        with patch("uav_system.fcu_serial.detect_serial", return_value=("/dev/demo", 921600)) as detect:
+        with patch("uav_system.common.detect_serial", return_value=("/dev/demo", 921600)) as detect:
             self.assertEqual(resolve_fcu_url("udp://:14540@"), "udp://:14540@")
             detect.assert_not_called()
             self.assertEqual(resolve_fcu_url("auto"), "/dev/demo:921600")
@@ -816,7 +1043,7 @@ class DeviceGuardTests(unittest.TestCase):
                     load_source_config(name, override)
 
     def test_camera_requires_continuous_recent_samples(self):
-        from uav_system import dataset_recorder as mod
+        from uav_system.recorder import dataset_recorder as mod
 
         window = mod.StreamWindow(0.15, 10)
         window.observe(116, 100)
@@ -895,7 +1122,7 @@ class OdomGateTests(unittest.TestCase):
         for ns in (0, 5_000_000_000, 20_000_000_001):
             self.assertIsNone(sample(ns))
         self.assertIsNone(sample(19_900_000_000, 19_900_000_001))
-        with patch("uav_system.safety.time.monotonic", return_value=10):
+        with patch("uav_system.common.time.monotonic", return_value=10):
             self.assertAlmostEqual(sample(19_900_000_000), 9.9)
         self.assertIsNone(sample(19_900_000_000))
         self.assertIsNone(sample(19_800_000_000))
@@ -917,7 +1144,7 @@ class OdomGateTests(unittest.TestCase):
                 with claim("serial", port), patch.dict(os.environ, ROS_DOMAIN_ID="75"):
                     with self.assertRaises(RuntimeError):
                         claim("serial", alias)
-            with patch("uav_system.safety.subprocess.run", return_value=SimpleNamespace(returncode=0)):
+            with patch("uav_system.common.subprocess.run", return_value=SimpleNamespace(returncode=0)):
                 with self.assertRaisesRegex(RuntimeError, "busy"):
                     claim_serial("serial:///dev/test_mock:921600")
 
@@ -943,7 +1170,7 @@ class StructureAndConfigTests(unittest.TestCase):
             cfg = yaml.safe_load((PKG / f"config/state_sources/{name}.yaml").read_text(encoding="utf-8"))
             self.assertTrue(("launch" in cfg["source"]) ^ ("node" in cfg["source"]))
             OdometryAdapter(cfg)
-        for name in ("propellerless_motor_check", "takeoff_hover_land"):
+        for name in ("propellerless_motor_check", "takeoff_hover_land", "figure_eight"):
             task, cfg, script = load_mission_from_yaml(PKG / f"config/mission/{name}.yaml")
             self.assertTrue(cfg["mission"].startswith("mission/"))
             self.assertTrue(Path(script).is_file())

@@ -201,7 +201,7 @@ def sample_source(args, source, log_path):
     if args.fcu_url:
         cmd.append(f"fcu_url:={args.fcu_url}")
 
-    from uav_system.safety import EKF_TIMEOUT, FCU_TIMEOUT, POSE_TIMEOUT, RC_TIMEOUT, InputClock
+    from uav_system.common import EKF_TIMEOUT, FCU_TIMEOUT, POSE_TIMEOUT, RC_TIMEOUT, InputClock
 
     node = Node("check_data_chain")
     clock = InputClock(node.get_clock())
@@ -381,7 +381,7 @@ def main():
     args = parser.parse_args()
     if not math.isfinite(args.warmup) or args.warmup < 0 or not math.isfinite(args.window) or args.window <= 0:
         parser.error("--warmup must be finite and non-negative, and --window must be finite and positive")
-    from uav_system.safety import claim
+    from uav_system.common import claim
     try:
         with claim("mission"):
             # Fail early on an active stack. Each child launch also claims its own lock.

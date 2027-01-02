@@ -16,7 +16,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "mission_source",
             default_value="propellerless_motor_check",
-            description="propellerless_motor_check | takeoff_hover_land",
+            description="propellerless_motor_check | takeoff_hover_land | figure_eight",
         ),
         DeclareLaunchArgument("mission_config", default_value="", description="Optional override YAML path"),
         DeclareLaunchArgument("auto_arm", default_value="", description="Use false. Terminal 2 requires a fresh SWA UP to DOWN transition."),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline evaluation of independent takeoff_hover_land recordings.
+"""Offline evaluation of independent hover and figure-eight recordings.
 
 python3 uav_system/eval/evaluate_hover.py flight_data/<session>/flight [more paths ...]
 Needs NumPy, SciPy, PyYAML, Node.js, PyGObject (Rsvg 2.0), Pycairo and a Chinese font.
@@ -88,15 +88,22 @@ class Flight:
         self.height = cfg["mission_config"]["height"] * 100
         self.speed = cfg["mission_config"]["climb_rate"]
         times = {r[1]: float(r[0]) for r in rows(folder / "mission.txt")}
+        if "DONE" not in times or "TAKEOFF" not in times:
+            raise ValueError("This round did not complete a flight")
         start = times["TAKEOFF"]
-        self.h, self.l, self.end = (times[k] - start for k in ("HOVER", "WAIT_LAND", "DONE"))
+        self.eight = "FIGURE_EIGHT" in times
+        self.segment = "八字" if self.eight else "悬停"
+        self.window = "figure_eight" if self.eight else "hover"
+        begin, finish = ("FIGURE_EIGHT", "HOLD_END") if self.eight else ("HOVER", "WAIT_LAND")
+        self.h, self.l = times[begin] - start, times[finish] - start
+        self.wait, self.end = times["WAIT_LAND"] - start, times["DONE"] - start
         self.dur = self.l - self.h
         state = rows(folder / "state.txt")
         self.land = next(float(s[0])-start for s in state
                          if s[1:3] == ["LAND", "1"] and float(s[0]) > times["WAIT_LAND"])
         self.lock = next(float(s[0])-start for s in state
                          if s[1:4] == ["FCU", "1", "0"] and float(s[0])-start >= self.land)
-        if not 0 < self.h < self.l <= self.land <= self.lock <= self.end + 0.2:
+        if not 0 < self.h < self.l <= self.wait <= self.land <= self.lock <= self.end + 0.2:
             raise ValueError("Inconsistent mission or landing timestamps")
         self.bat = np.array([[float(r[0])-start, float(r[2]), 100*float(r[4])] for r in state
                              if r[1] == "BAT" and -2 <= float(r[0])-start <= self.end])
@@ -104,7 +111,7 @@ class Flight:
                             ("nokov", "openvins", "px4_odom", "ev", "setpoint")]
         self.hz = []
         for name, a in zip(("NOKOV", "OpenVINS", "PX4", "EV", "Setpoint"), (n, v, p, ev, sp)):
-            check_stream(a, name, self.l if name == "Setpoint" else self.lock)
+            check_stream(a, name, self.wait if name == "Setpoint" else self.lock)
             ts = a[(a[:, 0] >= self.h) & (a[:, 0] < self.l), 0]
             self.hz.append(1 / np.mean(np.diff(ts)))
 
@@ -131,16 +138,20 @@ class Flight:
         _, i, j = np.intersect1d(samples[:, 0], raw[:, 0], return_indices=True)
         self.matches = len(i), len(samples)
         self.ev_diff = length(samples[i, 1:4] - fixed[j]).max()*100 if len(i) else np.nan
-        # Exclude the handover hold pose, which can precede the WAIT_LAND event by milliseconds.
-        pos = (sp[:, 0] >= self.h) & (sp[:, 0] < self.l)
-        self.goal = rp.apply(np.median(sp[pos, 1:4], axis=0) - pi) * 100
-        pre = (sp[:, 0] >= 0) & (sp[:, 0] < self.h)
-        self.ref = np.vstack(([0, 0], np.c_[sp[pre, 0], (sp[pre, 3] - pi[2])*100],
-                              [self.h, self.goal[2]], [self.l, self.goal[2]]))
-        self.hover = w = (t >= self.h) & (t < self.l)
+        # Setpoints use PX4's local frame. Never fit or recenter the target separately.
+        sp = sp[sp[:, 0] < self.wait]
+        target = rp.apply(sp[:, 1:4] - pi) * 100
+        self.ref = np.column_stack((sp[:, 0], target))[sp[:, 0] >= 0]
+        self.active = w = (t >= self.h) & (t < self.l)
         self.late = late = w & (t >= self.l-5)
         self.err = {"PX4": self.p-self.n, "OpenVINS": self.v-self.n}
-        self.track = self.n - self.goal
+        if self.eight:
+            self.track = np.full_like(self.n, np.nan)
+            self.track[w] = self.n[w] - interp(sp, target, t[w])
+        else:
+            pos = (sp[:, 0] >= self.h) & (sp[:, 0] < self.l)
+            self.goal = rp.apply(np.median(sp[pos, 1:4], axis=0) - pi) * 100
+            self.track = self.n - self.goal
         self.xy = length(self.n[:, :2])
         self.summary = [
             self.dur, self.n[w, 2].mean(), self.p[w, 2].mean(), self.v[w, 2].mean(),
@@ -149,15 +160,19 @@ class Flight:
             *[x for e in self.err.values() for x in (e[w, 2].mean(), rms(length(e[w, :2])), rms(length(e[w])))]
         ]
 
+        self.labels = [self.segment + "时长 / s", *LABELS]
+        self.method = ("按 FIGURE_EIGHT 至 HOLD_END 前统计。目标为同一时刻插值的记录设定点。"
+                       if self.eight else "按 HOVER 至 WAIT_LAND 前统计。目标为悬停段设定点中位数。")
+
     def save_tables(self):
         self.out.mkdir(exist_ok=True)
-        np.savetxt(self.out/"aligned.csv", np.c_[self.t, self.hover, self.n, self.p, self.v],
+        np.savetxt(self.out/"aligned.csv", np.c_[self.t, self.active, self.n, self.p, self.v],
                    fmt=["%.7f", "%d"]+["%.5f"]*9, delimiter=",", comments="",
-                   header="time_s,hover," + ",".join(f"{s}_{k}_cm" for s in ("nokov","px4","openvins") for k in "xyz"))
+                   header=f"time_s,{self.window}," + ",".join(f"{s}_{k}_cm" for s in ("nokov","px4","openvins") for k in "xyz"))
         with (self.out/"metrics.csv").open("w", newline="") as f:
             out = csv.writer(f)
             out.writerow("window,estimate_minus_reference,frames,bias_x_cm,bias_y_cm,bias_z_cm,rmse_x_cm,rmse_y_cm,rmse_z_cm,rmse_xy_cm,rmse_3d_cm,p95_3d_cm,max_3d_cm".split(","))
-            for name, mask in (("hover", self.hover), ("last_5s", self.late), ("takeoff_to_ground", self.t < self.land)):
+            for name, mask in ((self.window, self.active), ("last_5s", self.late), ("takeoff_to_ground", self.t < self.land)):
                 if name != "takeoff_to_ground":
                     out.writerow([name, "NOKOV-target", mask.sum(), *metrics(self.track[mask]).round(5)])
                 for key, e in self.err.items():
@@ -165,19 +180,20 @@ class Flight:
         with (self.out/"summary.txt").open("w", encoding="utf-8") as f:
             print(self.session, self.label, "闭环", file=f)
             print(f"目标 {self.height:.1f} cm，爬升 {self.speed:.2f} m/s", file=f)
-            print(f"相对 TAKEOFF，悬停 [{self.h:.3f}, {self.l:.3f}) s，落地 {self.land:.3f} s，上锁 {self.lock:.3f} s", file=f)
-            print(f"动捕悬停帧数 {self.hover.sum()}，频率（Hz）NOKOV / OpenVINS / PX4 / EV / 设定点", np.round(self.hz, 2), file=f)
+            print(f"相对 TAKEOFF，{self.segment} [{self.h:.3f}, {self.l:.3f}) s，落地 {self.land:.3f} s，上锁 {self.lock:.3f} s", file=f)
+            print(f"动捕{self.segment}帧数 {self.active.sum()}，频率（Hz）NOKOV / OpenVINS / PX4 / EV / 设定点", np.round(self.hz, 2), file=f)
             print("起飞至落地 EV 同时间戳匹配 %d/%d，最大位置差 %.6f cm" % (*self.matches, self.ev_diff), file=f)
             print("初始偏航对齐角（度）OpenVINS / PX4", self.angles.round(3), file=f)
-            print("悬停目标点在动捕相对坐标系中的位置（cm）", self.goal.round(3), file=f)
-            for label, x in zip(LABELS, self.summary):
+            if not self.eight:
+                print("悬停目标点在动捕相对坐标系中的位置（cm）", self.goal.round(3), file=f)
+            for label, x in zip(self.labels, self.summary):
                 print(f"{label}    {x:.3f}", file=f)
             if len(self.bat):
                 print(f"记录区间电池最低采样电压 {self.bat[:,1].min():.3f} V，最低电量读数 {self.bat[:,2].min():.0f} %", file=f)
-            print(METHOD, file=f)
+            print(METHOD, self.method, file=f)
 
 
-LABELS = ["悬停时长 / s", "动捕平均高度 / cm", "PX4 平均高度 / cm", "OpenVINS 平均高度 / cm",
+LABELS = ["动捕平均高度 / cm", "PX4 平均高度 / cm", "OpenVINS 平均高度 / cm",
           "实际高度 − 目标 / cm", "高度跟踪 RMSE / cm", "平均水平距离 / cm", "最大水平距离 / cm",
           "末 5 秒平均高度 / cm", "末 5 秒高度标准差 / cm", "落地后水平距离 / cm"]
 for source in ("PX4", "OpenVINS"):
@@ -185,7 +201,7 @@ for source in ("PX4", "OpenVINS"):
 
 METHOD = """以 NOKOV 机体位姿为参考，使用本轮 config.yaml 的外参将相机 IMU 转到机体参考点。
 各轨迹减去 TAKEOFF 前 1 秒各自的位置均值，以平均偏航对齐到动捕坐标系。保留尺度和时间戳。
-按 NOKOV 采样时刻线性插值，不外推。水平距离从起飞点算起。目标为 HOVER 段设定点中位数。
+按 NOKOV 采样时刻线性插值，不外推。水平距离从起飞点算起。
 定位偏差为估计减动捕。RMSE 为均方根误差，三维 RMSE 对三个方向的误差平方和取均值后开方。
 PX4 融合了主定位源。误差也可能包含外参、同步和传输延时的影响。"""
 
@@ -214,11 +230,12 @@ def export_pages(folder, pages):
 
 def web_report(f):
     data = np.c_[f.t, f.n, f.p, f.v].round(6).tolist()
-    report = dict(labels=LABELS, name=f.label, session=f.session, h=f.h, l=f.l, lock=f.lock, land=f.land,
-                  end=f.end, speed=f.speed, goal=f.goal.tolist(), height=f.height,
-                  stats=np.round(f.summary, 5).tolist(), frames=int(f.hover.sum()), data=data,
+    report = dict(labels=f.labels, segment=f.segment, method=f.method, folder=f.folder.name,
+                  eight=f.eight, name=f.label, session=f.session, h=f.h, l=f.l, lock=f.lock, land=f.land,
+                  end=f.end, speed=f.speed, height=f.height, goal=None if f.eight else f.goal.tolist(),
+                  stats=np.round(f.summary, 5).tolist(), frames=int(f.active.sum()), data=data,
                   sp=f.ref.round(5).tolist(), bat=f.bat.round(4).tolist(),
-                  metrics=[metrics(e[f.hover]).round(4).tolist() for e in (f.track, *f.err.values())])
+                  metrics=[metrics(e[f.active]).round(4).tolist() for e in (f.track, *f.err.values())])
     chart_js = Path(__file__).with_name("hover_charts.js")
     template = Path(__file__).with_name("hover_report.html").read_text(encoding="utf-8")
     payload = json.dumps(report, separators=(",", ":"), allow_nan=False)
@@ -234,7 +251,15 @@ def web_report(f):
 
 
 def evaluate(folder):
-    f = Flight(folder/"flight" if (folder/"flight").is_dir() else folder)
+    if (folder/"flight").is_dir():
+        rounds = [p.parent for p in sorted(folder.glob("flight*/mission.txt"))
+                  if {"TAKEOFF", "DONE"} <= {r[1] for r in rows(p)}]
+        if not rounds:
+            raise ValueError("No completed flight in session")
+        for path in rounds:
+            evaluate(path)
+        return
+    f = Flight(folder)
     f.save_tables()
     web_report(f)
     print(f.label, f.out)

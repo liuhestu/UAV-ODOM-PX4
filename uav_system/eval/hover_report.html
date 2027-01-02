@@ -1,5 +1,5 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>悬停实验 · 飞行复盘</title>
+<title>飞行复盘</title>
 <style>
 *{box-sizing:border-box}body{margin:0;color:#132e45;background:#f3f6f9;font:15px/1.5 system-ui,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
 main{max-width:1210px;margin:auto;padding:25px 26px 42px}header,.bar,.legend,nav,.row{display:flex;align-items:center;gap:18px}header,.bar,.row{justify-content:space-between}header{margin-bottom:16px}h1,h2,p{margin:0}h1{font-size:29px;letter-spacing:.02em}h2{font-size:18px}small,.sub{font-size:13px;color:#536c81}header small{font-weight:600;letter-spacing:.04em}nav{background:#e5ebf1;padding:4px;border-radius:9px;gap:3px}
@@ -39,20 +39,37 @@ table{color:var(--body);width:100%;font-size:14px;border-collapse:collapse;margi
 @media(max-width:700px){#assessment .grid{gap:18px}#assessment td,#assessment th{padding:7px 8px;font-size:13px}}
 #canvas{outline-offset:3px}
 @media(max-width:700px){#hint{display:none}.plot{padding-left:4px;padding-right:7px}.stat small{font-size:12px}.stat strong{font-size:20px}.legend{gap:6px}.note{font-size:13px}#tip{font-size:12px}}
+#canvas.space svg{cursor:grab;touch-action:none;overflow:hidden}
+#canvas.space svg:active{cursor:grabbing}
+#spaceTools,#scrub{margin:8px 10px}
+#spaceTools .row{justify-content:flex-start;gap:5px;flex-wrap:wrap}
+#spaceTools button{font-size:13px;color:#205277;background:#edf4f8;padding:5px 11px}
+#spaceTools button[aria-pressed=true]{color:white;background:#153955}
+#spaceTools small{margin-left:auto}
+#scrub .row{gap:12px;flex-wrap:nowrap}#moment{flex:1;accent-color:#007e69;min-width:0}
+#when{font-size:14px;min-width:62px;text-align:right}
+#coords{display:flex;flex-wrap:wrap;gap:3px 19px;font-size:13px;margin-top:6px;min-height:21px}
+#coords span{white-space:nowrap}
+@media(max-width:540px){header small{overflow-wrap:anywhere}nav button{padding:7px 2px;font-size:13px}#spaceTools small{display:none}#spaceTools button{padding:6px 9px}#coords{min-height:88px;display:grid;gap:0}#coords b{display:none}}
 </style></head><body>
 <main>
 <header><div><h1 id="name"></h1><small id="detail"></small></div><nav id="mode"></nav></header>
 
 <section class="stats" id="stats"></section>
 <section class="plot"><div class="bar"><b id="title"></b><div class="legend" id="legend"></div></div>
+<div id="spaceTools" hidden><div class="row">
+<button id="reset">重置视角</button><button id="above">俯视</button><button id="window" aria-pressed="false"></button>
+<button id="out" aria-label="缩小">−</button><button id="in" aria-label="放大">＋</button>
+<small>拖动旋转 · 滚轮缩放</small></div></div>
 <div id="canvas" tabindex="0" aria-label="用方向键查看曲线取值"><svg id="graph" role="img"></svg><div id="tip" hidden></div></div>
+<div id="scrub" hidden><div class="row"><label for="moment">飞行时间</label><input id="moment" type="range" min="0" value="0" step="0.01"><output id="when"></output></div><div id="coords"></div></div>
 <p class="note" id="note"></p><div class="row downloads"><small id="hint">点击图例显隐曲线，移动指针查看读数</small>
 <button data-format="png" title="导出当前可见曲线">导出 PNG</button>
 <button data-format="svg" title="导出当前可见曲线">导出 SVG</button>
-<a download="flight.pdf" href="data:application/pdf;base64,__PDF__" title="下载全部三页报告">下载 PDF 报告</a>
+<a download="flight.pdf" href="data:application/pdf;base64,__PDF__" title="下载完整报告（含默认三维视角）">下载 PDF 报告</a>
 </div><small id="notice" role="status"></small></section>
 <section id="assessment">
-<div class="row"><h2>悬停跟踪与定位精度</h2>
+<div class="row"><h2 id="assessmentTitle"></h2>
 <div class="exports"><button data-format="png" title="下载完整评估表">评估表 PNG</button><button data-format="svg" title="下载完整评估表">评估表 SVG</button></div></div>
 <div class="grid" id="groups"></div>
 </section>
@@ -60,18 +77,19 @@ table{color:var(--body);width:100%;font-size:14px;border-collapse:collapse;margi
 <div class="scroll"><table id="table"></table></div><p class="sub" id="tablenote"></p></section>
 <section><details><summary>数据来源与计算方法</summary><div id="method"></div>
 <p>使用本轮安装外参将传感器位姿转换到机体参考点。各轨迹减去进入 TAKEOFF 前 1 秒的位置均值，按这段时间的平均偏航对齐至动捕坐标系。保留尺度，不平移时间轴，按动捕采样时间线性插值。</p>
-<p>从 HOVER 进入时刻统计到 WAIT_LAND 前。水平距离以起飞点为原点，跟踪误差以悬停目标点中位数为基准。定位误差按同一时刻的估计位置减动捕位置。RMSE 为均方根误差，三维 P95 为三维距离误差的第 95 百分位。外参和时钟同步误差可能影响结果。</p>
-<p>PX4 已融合主定位源，OpenVINS 在 NOKOV 闭环时仅参与旁路记录。每种配置只有一次悬停实验，数据仅描述本次表现。</p>
+<p><span id="scope"></span>水平距离以起飞点为原点。定位误差按同一时刻的估计位置减动捕位置。RMSE 为均方根误差，三维 P95 为三维距离误差的第 95 百分位。外参和时钟同步误差可能影响结果。</p>
+<p>PX4 已融合主定位源，OpenVINS 在 NOKOV 闭环时仅参与旁路记录。数据仅描述本次表现。</p>
 </details></section><footer id="foot"></footer>
 </main>
 <script>
 const f=/*FLIGHT*/;
 const $=id=>document.getElementById(id),g=$('graph'),tip=$('tip');
 /*CHARTS*/
-let mode=0,hidden=new Set(),cursor=0;
+let mode=f.eight?4:0,hidden=new Set(),cursor=0,view=defaultView(f);
+$('moment').max=f.end;$('moment').value=(f.h+f.l)/2;
 function buttons(id,labels,current,change){
  const el=$(id);el.replaceChildren();
- labels.forEach((s,i)=>{const b=document.createElement('button');b.textContent=s;b.className=i===current?'on':'';b.setAttribute('aria-pressed',i===current);b.onclick=()=>{hidden.clear();change(i);draw()};el.append(b)})
+ labels.forEach(([i,s])=>{const b=document.createElement('button');b.textContent=s;b.className=i===current?'on':'';b.setAttribute('aria-pressed',i===current);b.onclick=()=>{hidden.clear();change(i);draw()};el.append(b)})
 }
 function table(f){
  for(const [key,value] of Object.entries(tableTheme))document.documentElement.style.setProperty('--'+key,value);
@@ -83,42 +101,103 @@ function table(f){
    </table></div>`).join('');
  $('groups').lastElementChild.insertAdjacentHTML('beforeend',
    '<div id="notes"><h3>统计口径</h3>'+notes.map(n=>'<p>'+esc(n)+'</p>').join('')+'</div>');
- $('tabletitle').textContent='悬停段分轴误差';
+ $('assessmentTitle').textContent=f.segment+'跟踪与定位精度';
+ $('scope').textContent=f.method;
+ $('tabletitle').textContent=f.segment+'段分轴误差';
  $('frames').textContent='动捕参考 '+f.frames+' 帧';
  const head=['计算方式','X RMSE','Y RMSE','Z RMSE','水平 RMSE','三维 RMSE','三维 P95','高度偏差'];
  const rows= f.metrics.map((m,i)=>[['动捕 − 目标点','PX4 − 动捕','OpenVINS − 动捕'][i],...[3,4,5,6,7,8].map(j=>fmt(m[j])),signed(m[2])]);
  $('table').innerHTML='<thead><tr><th>'+head.join('</th><th>')+'</th></tr></thead><tbody>'+rows.map(r=>'<tr><td>'+r.join('</td><td>')+'</td></tr>').join('')+'</tbody>';
  $('tablenote').textContent='单位为厘米。第一行衡量飞行跟踪，后两行衡量位置估计与动捕之间的差异。';
 }
+function renderSpace(lines,W){
+ const H=W<540?355:474, box=$('canvas'),slider=$('moment');
+ const bounds=view.segment?[f.h,f.l]:[f.data[0][0],f.data.at(-1)[0]];
+ slider.min=bounds[0];slider.max=bounds[1];
+ slider.value=Math.min(bounds[1],Math.max(bounds[0],slider.valueAsNumber));
+ let xy;
+ function paint(){
+   const scene=spacePlot(f,lines,W,H,hidden,view);
+   xy=scene.xy;
+   g.setAttribute('viewBox','0 0 '+W+' '+H);
+   g.innerHTML=scene.svg+'<g id="cursor"></g>';
+   mark();
+ }
+ function mark(){
+   const t=slider.valueAsNumber;
+   let dots='',values=[];
+   for(const [i,l] of lines.entries()){
+     if(hidden.has(i)||t>l.points.at(-1)[0]||t<l.points[0][0])continue;
+     const [,x,y,z]=nearest(l.points,t),[cx,cy]=xy(x,y,z);
+     dots+='<circle cx="'+cx+'" cy="'+cy+'" r="5" fill="'+l.color+'" stroke="white" stroke-width="1.6"/>';
+     values.push('<span style="color:'+l.color+'">'+l.name+'  '+[x,y,z].map(x=>fmt(x,1)).join(' / ')+'</span>');
+   }
+   $('cursor').innerHTML=dots;
+   $('when').textContent=fmt(t,1)+' s';
+   $('coords').innerHTML='<b>XYZ / cm</b>'+values.join('');
+ }
+ slider.oninput=mark;
+ $('window').textContent='仅'+f.segment+'段';
+ $('window').setAttribute('aria-pressed',view.segment);
+ $('window').onclick=()=>{view.segment=!view.segment;renderSpace(lines,W)};
+ $('reset').onclick=()=>{view={...defaultView(f),segment:view.segment};paint()};
+ $('above').onclick=()=>{view.az=0;view.el=Math.PI/2;view.zoom=1;paint()};
+ function zoom(factor){view.zoom=Math.max(.55,Math.min(5,view.zoom*factor));paint()}
+ $('in').onclick=()=>zoom(1.2);$('out').onclick=()=>zoom(1/1.2);
+ g.onwheel=e=>{e.preventDefault();zoom(Math.exp(-e.deltaY*.001))};
+ let drag;
+ const tilt=(az,el)=>{view.az=az;view.el=Math.max(.08,Math.min(Math.PI/2,el));paint()};
+ g.onpointerdown=e=>{g.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,view.az,view.el]};
+ g.onpointermove=e=>{if(drag)tilt(drag[2]-(e.clientX-drag[0])*.008,drag[3]+(e.clientY-drag[1])*.009)};
+ g.onpointerup=g.onlostpointercapture=g.onpointercancel=()=>drag=null;
+ g.onpointerleave=null;
+ box.onkeydown=e=>{
+   if(!e.key.startsWith('Arrow'))return;
+   e.preventDefault();
+   tilt(view.az+.09*((e.key==='ArrowLeft')-(e.key==='ArrowRight')),view.el+.09*((e.key==='ArrowUp')-(e.key==='ArrowDown')));
+ };
+ paint();
+}
+function nearest(points,t){
+ let l=0,r=points.length-1;
+ while(l<r){const m=(l+r)>>1;if(points[m][0]>=t)r=m;else l=m+1}
+ if(l>0&&t-points[l-1][0]<points[l][0]-t)l--;
+ return points[l];
+}
 function draw(){
- $('name').textContent=f.name+' 悬停复盘';
- document.title=f.name+' 悬停复盘 · '+f.session;
- $('detail').textContent=f.session+'　·　目标 '+fmt(f.height,0)+' cm　·　爬升 '+f.speed+' m/s';
- buttons('mode',['飞行轨迹','定位误差',...(f.bat.length?['电池记录']:[])],mode,i=>mode=i);
+ $('name').textContent=f.name+' '+f.segment+'复盘';
+ document.title=f.name+' '+f.segment+'复盘 · '+f.session;
+ $('detail').textContent=f.session+'/'+f.folder+'　·　目标 '+fmt(f.height,0)+' cm　·　爬升 '+f.speed+' m/s';
+ buttons('mode',[[4,'3D 轨迹'],[0,'飞行曲线'],[1,'定位误差'],...(f.bat.length?[[2,'电池记录']]:[])],mode,i=>mode=i);
  const c=flightChart(f,mode),bat=mode===2;
  $('title').textContent=c.label;$('note').textContent=c.note;
  $('stats').innerHTML=c.stats.map(([s,v,u])=>'<div class="stat"><small>'+s+'</small><strong>'+v+' <span>'+(u||'cm')+'</span></strong></div>').join('');
  $('legend').innerHTML=c.lines.map((l,i)=>'<button aria-pressed="'+(!hidden.has(i))+'" class="'+(hidden.has(i)?'off':'')+'"><i style="border-color:'+l.color+';border-top-style:'+(l.dash?'dashed':'solid')+'"></i>'+l.name+'</button>').join('');
  document.querySelectorAll('#legend button').forEach((el,i)=>el.onclick=()=>{hidden.has(i)?hidden.delete(i):hidden.add(i);draw()});
- $('foot').textContent=f.session+'/flight/';
+ $('foot').textContent=f.session+'/'+f.folder+'/';
  $('method').replaceChildren();
- {const q=f,p=document.createElement('p');p.textContent=q.name+' 闭环的悬停时间区间为 ['+fmt(q.h,3)+', '+fmt(q.l,3)+') 秒。记录的相对目标高度为 '+fmt(q.goal[2])+' cm，落地 '+fmt(q.land)+' 秒，上锁 '+fmt(q.lock)+' 秒。';$('method').append(p)}
- const W=Math.max(306,$('canvas').clientWidth);
+ {const q=f,p=document.createElement('p');p.textContent=q.name+' 闭环的'+f.segment+'时间区间为 ['+fmt(q.h,3)+', '+fmt(q.l,3)+') 秒。落地 '+fmt(q.land)+' 秒，上锁 '+fmt(q.lock)+' 秒。';$('method').append(p)}
+ const W=$('canvas').clientWidth||900, space=mode===4;
+ tip.hidden=true;
+ $('spaceTools').hidden=$('scrub').hidden=!space;
+ $('canvas').classList.toggle('space',space);
+ $('canvas').setAttribute('aria-label',space?'用方向键旋转轨迹':'用方向键查看曲线取值');
+ $('hint').textContent=space?'点击图例显隐轨迹，滑动时间轴查看各轨迹位置':'点击图例显隐曲线，移动指针查看读数';
+ g.setAttribute('aria-label',c.label);
+ for(const btn of document.querySelectorAll('.plot [data-format]'))btn.disabled=hidden.size===c.lines.length;
+ if(space)return renderSpace(c.lines,W);
+ g.onwheel=g.onpointerup=g.onlostpointercapture=g.onpointercancel=null;
  const {svg,height,x0,x1,xmin,xmax,X,top,bottom}=plot(f,mode,c,W,hidden);
  g.setAttribute('viewBox','0 0 '+W+' '+height);
- g.setAttribute('aria-label',c.label);
  g.innerHTML=svg+'<g id="cursor"></g>';
- tip.hidden=true;
- for(const btn of document.querySelectorAll('.plot [data-format]'))btn.disabled=hidden.size===c.lines.length;
  function show(t){
   cursor=t;const x=X(t);
   let text='<b>'+fmt(t)+' s</b>　'+(bat?'邻近采样':mode===0?'高度 / 水平距离 (cm)':'高度差 / 水平误差 (cm)');
   c.lines.forEach((s,i)=>{
    const p=s.points;
    if(hidden.has(i)||!p.length||t>p.at(-1)[0]+.02)return;
-   let l=0,r=p.length-1;while(l<r){let m=(l+r)>>1;if(p[m][0]>=t)r=m;else l=m+1}
-   if(l>0&&t-p[l-1][0]<p[l][0]-t)l--;
-   text+='<br>'+s.name+'　'+p[l].slice(1).filter(v=>v!==null).map(v=>fmt(v)).join(' / ')+(bat?(i?' %':' V')+'　@ '+fmt(p[l][0],1)+' s':'')
+   const point=nearest(p,t);
+   text+='<br>'+s.name+'　'+point.slice(1).filter(v=>v!==null).map(v=>fmt(v)).join(' / ')+(bat?(i?' %':' V')+'　@ '+fmt(point[0],1)+' s':'')
   });
   $('cursor').innerHTML=line(x,top,x,bottom,'#14334d','3 3');
   tip.innerHTML=text;tip.hidden=false;tip.style.left=Math.max(0,Math.min(W-tip.offsetWidth,x>W/2?x-tip.offsetWidth-10:x+10))+'px';tip.style.top=(top+6)+'px'
@@ -136,8 +215,8 @@ function download(blob,filename){
  setTimeout(()=>URL.revokeObjectURL(link.href),30000);
 }
 async function exportChart(format,index){
- const name=['trajectory','errors','battery','statistics'][index];
- const svg=new Blob([page(f,index,hidden)],{type:'image/svg+xml;charset=utf-8'});
+ const name=['trajectory','errors','battery','statistics','trajectory_3d'][index];
+ const svg=new Blob([page(f,index,hidden,view)],{type:'image/svg+xml;charset=utf-8'});
  if(format==='svg')return download(svg,name+'.svg');
  const image=new Image();
  image.src=URL.createObjectURL(svg);

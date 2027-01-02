@@ -14,8 +14,12 @@ class BuildPy(_build_py):
 setup(
     name=package_name,
     version="2.0.0",
-    packages=[package_name],
-    package_dir={package_name: "."},
+    packages=[package_name, f"{package_name}.mission", f"{package_name}.recorder"],
+    package_dir={
+        package_name: ".",
+        f"{package_name}.mission": "mission",
+        f"{package_name}.recorder": "recorder",
+    },
     cmdclass={"build_py": BuildPy},
     data_files=[
         # ROS 2 ament_index 必需的空标记文件，删除会导致 ros2 launch / get_package_share_directory 找不到本包

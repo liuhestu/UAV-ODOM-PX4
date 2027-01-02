@@ -14,7 +14,7 @@ from launch.event_handlers import OnProcessExit, OnShutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
-from uav_system import dataset_recorder, flight_recorder
+from uav_system.recorder import dataset_recorder, flight_recorder
 
 
 def _process_running(executable_name):
@@ -100,7 +100,7 @@ def _launch_setup(context):
         if not config and source in ("openvins", "nokov"):
             config = str(_source_config(source))
         recorder = ExecuteProcess(
-            cmd=[sys.executable, "-m", "uav_system.flight_recorder", str(session), source, config],
+            cmd=[sys.executable, "-m", "uav_system.recorder.flight_recorder", str(session), source, config],
             output="screen",
         )
 

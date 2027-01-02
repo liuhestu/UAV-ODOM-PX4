@@ -152,7 +152,7 @@ def dataset_actions(session, profile, color_fps, *, start_camera, start_vio, qui
     wait_color = use_color and (start_camera or start_vio or not use_infra)
     streams = (("infra", use_infra), ("color", wait_color), ("imu", use_imu))
     required = [name for name, enabled in streams if enabled]
-    cmd = [sys.executable, "-m", "uav_system.dataset_recorder"]
+    cmd = [sys.executable, "-m", "uav_system.recorder.dataset_recorder"]
     check = ExecuteProcess(cmd=cmd + [f"--{name}" for name in required], output="screen")
     actions.extend([
         LogInfo(msg="[record] Waiting for fresh " + " + ".join(required) + " data"),

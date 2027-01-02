@@ -100,7 +100,7 @@ class FlightLog:
                     self.summary()
                     if self.settings["state_source"] != "openvins":
                         print("[flight] Receiving NOKOV ground truth", flush=True)
-                if self.phase in ("LINK_TEST", "TAKEOFF", "HOVER"):
+                if self.phase in ("LINK_TEST", "TAKEOFF", "HOVER", "HOLD_START", "FIGURE_EIGHT", "HOLD_END"):
                     self.active_truth += 1
 
     def snapshot(self):
@@ -108,9 +108,10 @@ class FlightLog:
             yaml.safe_dump({**self.settings, **self.config}, stream, allow_unicode=True, sort_keys=False)
 
     def summary(self):
-        hover = self.times.get("HOVER")
-        end = self.times.get("hover_end")
-        duration = f"{(end - hover) / 1e9:.2f} s" if hover and end else "—"
+        eight = self.config.get("mission_source") == "figure_eight"
+        start = self.times.get("FIGURE_EIGHT" if eight else "HOVER")
+        end = self.times.get("HOLD_END" if eight else "hover_end")
+        duration = f"{(end - start) / 1e9:.2f} s" if start and end else "—"
         height = self.config.get("mission_config", {}).get("height")
         lines = {
             "任务结果": self.outcome,
@@ -121,7 +122,7 @@ class FlightLog:
             "起飞检测": wall_time(self.times.get("takeoff")),
             "落地检测": wall_time(self.times.get("ground")),
             "上锁确认": wall_time(self.times.get("disarm")),
-            "悬停时长": duration,
+            ("八字时长" if eight else "悬停时长"): duration,
             "目标高度": f"{height} m" if height is not None else "—",
             "动捕真值": f"{self.truth_count} 帧" if self.truth_count else "未采集",
             "任务执行阶段动捕": f"{self.active_truth} 帧",

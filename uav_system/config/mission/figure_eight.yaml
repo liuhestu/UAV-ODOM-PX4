@@ -1,0 +1,16 @@
+# 以解锁确认时的位置为交叉点，固定起飞航向。距离单位 m，时间单位 s。
+mission: mission/figure_eight.py
+auto_arm: false
+height: 1.0
+climb_rate: 0.3
+height_tolerance: 0.08
+flight_timeout: 30.0          # 仅起飞段
+width: 2.4                    # 沿起飞时机体左右方向的总宽度
+depth: 1.2                    # 沿起飞时机体前后方向的总深度
+duration_seconds: 75.0        # 一整圈，包含首尾各 3 s 的平滑加减速
+hold_seconds: 3.0             # 开始前、结束后各在中心保持的时间
+center_tolerance: 0.20        # 中心保持的水平、垂直容差
+center_timeout: 10.0          # 每次等待中心保持的最长时间
+max_tracking_error: 0.35      # 到当前目标点的最大水平距离
+max_xy_deviation: 1.70        # 相对起飞点的水平围栏半径
+max_z_deviation: 0.30         # 高度保护

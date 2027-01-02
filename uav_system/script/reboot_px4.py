@@ -18,7 +18,7 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from uav_system.fcu_serial import detect_serial
+from uav_system.common import detect_serial
 
 
 def _mavros_running():

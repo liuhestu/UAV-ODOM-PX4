@@ -7,7 +7,7 @@ import time
 import numpy as np
 import yaml
 from uav_system.geometry import OdometryAdapter, rotation
-from uav_system.safety import FCU_TIMEOUT, GROUND_TIMEOUT, POSE_TIMEOUT, InputClock, claim
+from uav_system.common import FCU_TIMEOUT, GROUND_TIMEOUT, POSE_TIMEOUT, InputClock, claim
 
 try:
     import rclpy

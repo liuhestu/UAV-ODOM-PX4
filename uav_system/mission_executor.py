@@ -11,7 +11,7 @@ import time
 import yaml
 from uav_system.geometry import rotation, vector
 from uav_system.odom_bridge import OdomGate
-from uav_system.safety import (
+from uav_system.common import (
     EKF_TIMEOUT, FCU_TIMEOUT, GROUND_TIMEOUT, POSE_TIMEOUT, RC_TIMEOUT, InputClock, claim,
 )
 
@@ -36,6 +36,7 @@ except ImportError:  # Pure-Python unit tests without ROS 2 installed
     QOS_BE = None
     QOS_REL = None
 ON_GROUND = 1
+IN_AIR = 2
 MAX_GROUND_DRIFT_M = 0.25
 MAX_GROUND_YAW_RAD = math.radians(15)
 PREFLIGHT_STANDBY_MODES = frozenset({"AUTO.LAND", "MANUAL", "STABILIZED", "ALTCTL", "POSCTL", "AUTO.LOITER"})
@@ -330,6 +331,8 @@ class MissionRunner:
                 return self._abort("FCU disarmed during mission")
             if local_pose is None:
                 return self._enter_land(now, "local pose or estimator invalid; setpoints stopped")
+            if getattr(self.task, "requires_airborne", False) and landed_state != IN_AIR:
+                return self._enter_land(now, "airborne state unconfirmed", local_pose)
             try:
                 target, phase, done = self.task.step(now, local_pose)
             except ValueError as exc:
@@ -535,8 +538,11 @@ class MissionExecutorNode(Node):
             if isinstance(req, CommandBool.Request) and req.value:
                 with self._lock:
                     self.runner.arm_result = ok
-            log = self.get_logger()
-            (log.info if ok else log.warn)(f"MAVROS {label}: {note}")
+            message = f"MAVROS {label}: {note}"
+            if ok:
+                self.get_logger().info(message)
+            else:
+                self.get_logger().warn(message)
 
         def done(future):
             try:
@@ -618,13 +624,14 @@ class MissionExecutorNode(Node):
 
         if state_text != self._last_log_state:
             self._last_log_state = state_text
-            logger = self.get_logger()
-            log = logger.info
-            if action.state == "ABORTED":
-                log = logger.warn if action.detail.startswith("RC takeover:") else logger.error
-            elif action.state == "DONE" and action.detail:
-                log = logger.warn
-            log(f"Mission Executor: {state_text}")
+            # rclpy Humble requires one fixed severity per logging call site.
+            message = f"Mission Executor: {state_text}"
+            if action.state == "ABORTED" and not action.detail.startswith("RC takeover:"):
+                self.get_logger().error(message)
+            elif action.state == "ABORTED" or (action.state == "DONE" and action.detail):
+                self.get_logger().warn(message)
+            else:
+                self.get_logger().info(message)
             event = dict(self.record_info, stamp_ns=time.time_ns(), phase=action.state, detail=action.detail,
                          connected=connected, armed=armed, landed=landed, mode=mode,
                          kill=kill, takeover=takeover)

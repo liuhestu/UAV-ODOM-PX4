@@ -16,6 +16,9 @@ set -u
 command -v colcon >/dev/null || { echo "请先安装 python3-colcon-common-extensions。" >&2; exit 1; }
 
 cd "$workspace_dir"
+# Clear stale setuptools build output and broken symlinks so deleted/moved files are never copied back into source.
+rm -rf build/uav_system/build
+find install/uav_system -xtype l -delete 2>/dev/null || true
 MAKEFLAGS="${MAKEFLAGS:--j2}" colcon build \
   --base-paths uav_system perception \
   --parallel-workers 1 \
@@ -42,8 +45,21 @@ def relink(dst: Path, src: Path):
 
 uav_sp = ws / "install/uav_system/lib" / py_ver / "site-packages/uav_system"
 if uav_sp.is_dir():
-    for name in ("__init__.py", "geometry.py", "safety.py", "fcu_serial.py", "odom_bridge.py", "mission_executor.py", "flight_recorder.py", "dataset_recorder.py"):
+    root_mods = ("__init__.py", "geometry.py", "common.py", "odom_bridge.py", "mission_executor.py")
+    for stale in ("fcu_serial.py", "position_mission.py", "flight_recorder.py", "dataset_recorder.py", "safety.py"):
+        p = uav_sp / stale
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+    for name in root_mods:
         relink(uav_sp / name, ws / "uav_system" / name)
+    for subpkg in ("mission", "recorder"):
+        src_sub = ws / "uav_system" / subpkg
+        dst_sub = uav_sp / subpkg
+        if dst_sub.is_symlink():
+            dst_sub.unlink()
+        dst_sub.mkdir(parents=True, exist_ok=True)
+        for src_file in sorted(src_sub.glob("*.py")):
+            relink(dst_sub / src_file.name, src_file)
 uav_share = ws / "install/uav_system/share/uav_system"
 if uav_share.is_dir():
     # Keep real directories (ros2 launch uses os.walk without followlinks) and symlink each file inside.

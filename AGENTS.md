@@ -12,7 +12,7 @@ Active development happens directly on Jetson (`/home/jetson/uav_odom_px4`):
 ## Project Structure & Module Organization
 
 This repository is a ROS 2 Humble `colcon` workspace:
-- `uav_system/`: pure-Python (`ament_python`) package with zero custom messages, containing `odom_bridge` (extrinsic/coordinate bridge to `/mavros/odometry/out`), `mission_executor` (lightweight PX4 Offboard position-loop runner directly using MAVROS2), `config/state_sources/`, `config/mission/`, `launch/`, `script/`, and `docs/`.
+- `uav_system/`: pure-Python (`ament_python`) package with zero custom messages, containing core nodes `odom_bridge.py` (extrinsic/coordinate bridge to `/mavros/odometry/out`) and `mission_executor.py` (lightweight PX4 Offboard position-loop runner via MAVROS2), shared modules `geometry.py` and `common.py`, and subdirectories `config/{state_sources,mission}/`, `launch/`, `mission/` (shared `PositionMission` base + tasks), `recorder/` (`flight_recorder.py`, `dataset_recorder.py`), `eval/` (hover & figure-eight offline reports), `script/`, and `docs/`.
 - `perception/open_vins/`: Git submodule (`https://github.com/liuhestu/openvins_uav`).
 - `perception/nokov/`: standalone ROS 2 `ament_python` package (`nokov_odometry`).
 - `third_party/`: local vendor SDKs/firmware excluded from Git via `.gitignore` and from `colcon` via `COLCON_IGNORE`.
@@ -26,7 +26,7 @@ Archived baselines:
 ```bash
 ./build.sh
 source install/setup.bash
-PYTHONPATH=.:perception/nokov python3 -m unittest -v uav_system/script/check_system_logic.py uav_system/script/test_nokov_odometry.py
+PYTHONPATH=.:perception/nokov python3 -B -m unittest -v uav_system/script/check_system_logic.py
 
 # Terminal 1: base data chain
 ros2 launch uav_system uav_system.launch.py state_source:=openvins

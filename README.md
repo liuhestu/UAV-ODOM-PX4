@@ -165,7 +165,7 @@ ros2 launch uav_system record_flight.launch.py tag:=room camera:=color mode:=dat
 > `color_fps:=<30/15>`：独立拉起D435i时的RGB帧率（默认 `30`）<br>
 > `mode:=flight(默认)/dataset/all`： 录制内容<br>
 > &emsp; `flight`: 使用TXT纯文本tum格式，按各话题原始发布频率记录轻量动捕/VIO/PX4 状态 <br>
-> &emsp; `dataset`: 录制rosbag2，存储双目图像、相机 IMU、标定信息及动捕真值。
+> &emsp; `dataset`: 录制rosbag2，存储双目图像、相机 IMU、标定信息及动捕真值。 <br>
 > `camera:=<all|infra_imu|infra|color_imu|color>` <br>
 > &emsp; `all`：彩色 + 灰度双目 + IMU（全量数据）<br>
 > &emsp; `infra_imu`：灰度双目 + IMU（常用双目VIO）(默认) <br>
@@ -301,14 +301,19 @@ uav_odom_px4/
 │   │   └── record_flight.launch.py     # 录制调度，支持终端 3 独立启动
 │   ├── config/
 │   │   ├── state_sources/              # openvins.yaml、nokov.yaml，定位源与坐标变换
-│   │   └── mission/                    # 卸桨测试与起飞悬停任务的 YAML 参数
+│   │   └── mission/                    # 卸桨测试、起飞悬停与水平八字任务的 YAML 参数
 │   ├── mission/
+│   │   ├── __init__.py                   # 相对起飞、定高与水平围栏公共基类（PositionMission）
 │   │   ├── propellerless_motor_check.py  # 卸桨电机测试
 │   │   ├── takeoff_hover_land.py         # 起飞、悬停、自动降落
 │   │   └── figure_eight.py               # 水平慢速八字任务
 │   ├── recorder/
 │   │   ├── flight_recorder.py            # 按任务保存 TXT 轨迹、状态、结果摘要和配置快照
 │   │   └── dataset_recorder.py           # 相机配置、数据流就绪检查与 rosbag2 录制
+│   ├── eval/
+│   │   ├── evaluate_hover.py             # 悬停与八字离线评估，生成网页、PDF、图表与指标
+│   │   ├── hover_charts.js               # 共享 SVG 图表渲染脚本
+│   │   └── hover_report.html             # 交互式离线评估报告模板
 │   ├── geometry.py                     # 坐标变换、杆臂补偿与协方差转换
 │   ├── common.py                       # 超时常量、输入时钟、进程/串口互斥与串口探测
 │   ├── odom_bridge.py                  # 校验并转换主定位源，向 PX4 发送外部位姿
@@ -317,8 +322,9 @@ uav_odom_px4/
 │   │   ├── check_system_logic.py       # 离线逻辑测试
 │   │   ├── check_data_chain.py         # 实机数据链路自检
 │   │   ├── reboot_px4.py               # 飞控软重启工具
+│   │   ├── figure_eight.html           # 水平八字轨迹离线预览
 │   │   └── mount-measure.html          # 相机安装测量、外参估算与动捕对齐说明
-│   └── docs/                           # 操作手册、流程图与本地验证记录
+│   └── docs/                           # 流程图与本地验证记录
 ├── flight_data/                        # 默认实验输出，目录格式见第 6 节
 └── third_party/                        # 本地 SDK 与固件，构建时跳过
 ```
